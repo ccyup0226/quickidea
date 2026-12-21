@@ -99,15 +99,28 @@ cargo test --workspace
 | 快捷键 | 功能 |
 | --- | --- |
 | `Double Shift` | Search Everywhere（搜类 / 文件 / 符号 / Spring 端点 / 动作） |
-| `Ctrl+Shift+F` | Find in Files（全项目搜索） |
-| `Ctrl+B` / `Ctrl+Click` | Go to Definition（跨文件定义跳转） |
+| `Ctrl+N` / `Ctrl+Shift+N` / `Ctrl+Alt+Shift+N` | 跳转类 / 跳转文件 / 跳转符号 |
+| `Ctrl+E` / `Ctrl+Shift+E` | 最近打开文件与工具窗口 / 最近修改的文件 |
+| `Ctrl+F12` | File Structure 弹窗（快速过滤跳转当前类的方法/字段） |
+| `Ctrl+G` | Go to Line:Column（跳转到指定行与列） |
+| `Ctrl+B` / `Ctrl+Click` / `F12` | Go to Definition（跨文件定义跳转） |
+| `Ctrl+Alt+←` / `Ctrl+Alt+→` | 导航后退 / 前进 |
+| `Ctrl+Shift+Backspace` | 跳转到上次编辑位置 |
+| `Ctrl+Q` | Quick Documentation（快速文档弹窗） |
 | `Alt+F7` | Find Usages（全工作区查找引用） |
+| `Ctrl+Shift+F` / `Ctrl+F` / `Ctrl+R` | 全项目搜索 / 文件内查找 / 文件内替换 |
 | `Alt+Enter` | Quick Fixes（自动导包、清理未使用导入、上下文意图） |
-| `Shift+F6` | Rename Symbol（全工作区重构重命名） |
-| `Ctrl+Alt+L` | Reformat Code（内置零插件格式化） |
-| `Ctrl+Alt+O` | Optimize Imports（优化并排序 Java 导入） |
+| `Shift+F6` / `Ctrl+Alt+V` | 全工作区重构重命名 / 提取局部变量 |
+| `Ctrl+Alt+L` / `Ctrl+Alt+O` | 内置零插件格式化 / 优化并排序 Java 导入 |
 | `Alt+Insert` | Generate Code（Getter/Setter / 构造器 / toString / equals） |
-| `Shift+F10` | Run Active Configuration（一键编译运行 / 跑测试） |
-| `Ctrl+F9` | Build Project（`javac` 极速编译与错误诊断） |
-| `Ctrl+D` / `Ctrl+Y` | 复制当前行 / 删除当前行 |
-| `Alt+F12` / `Alt+9` / `Alt+8` | 切换 终端 / Git / Spring 端点面板 |
+| `Ctrl+W` / `Ctrl+Shift+W` | 语义扩大选区 / 缩小选区 |
+| `Ctrl+D` / `Ctrl+Y` | 复制选中或当前行 / 删除当前行 |
+| `Ctrl+Shift+↑↓` / `Alt+Shift+↑↓` | 上下移动当前代码行 |
+| `Shift+Enter` / `Ctrl+Alt+Enter` | 下方 / 上方新开缩进行（不截断当前行） |
+| `Ctrl+Shift+Enter` | 智能补全当前语句（自动补 `;` 或 `{ }`） |
+| `Ctrl+Shift+U` / `Ctrl+Shift+J` | 大小写切换 / 智能合并行 |
+| `Ctrl+/` / `Ctrl+Shift+/` | 切换行注释 / 切换块注释 |
+| `F2` / `Shift+F2` | 跳转到下一个 / 上一个错误或警告 |
+| `Shift+F10` / `Ctrl+F9` | 一键运行（自动注入 QuickRebel） / `javac` 编译检查 |
+| `Ctrl+F10` | **QuickRebel 零重启热替换（内置 JRebel）** |
+| `Alt+1` / `6` / `7` / `8` / `9` / `F12` | 项目树 / QuickRebel / 结构 / Spring 端点 / Git / 终端 |

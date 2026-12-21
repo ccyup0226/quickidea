@@ -10,10 +10,14 @@ import {
   wsBase,
 } from './api/client';
 import {
+  openFileStructureModal,
   openGenerateModal,
+  openGoToLineModal,
   openKeymapModal,
   openNewJavaFileModal,
+  openQuickDocModal,
   openQuickFixModal,
+  openRecentFilesModal,
   openRenameModal,
   openWorkspaceModal,
 } from './components/dialogs';
@@ -32,6 +36,12 @@ import {
 import { QuickCodeEditor } from './editor/codeEditor';
 import { BottomPanelKind, LeftPanelKind, OpenTab, RightPanelKind, showToast, store } from './state/store';
 
+interface NavPoint {
+  path: string;
+  line: number;
+  col: number;
+}
+
 export class QuickIdeaApp {
   private root: HTMLElement;
   private editor: QuickCodeEditor | null = null;
@@ -49,6 +59,12 @@ export class QuickIdeaApp {
   private lastShiftTime = 0;
   private blameTimer: number | undefined;
   private diagTimer: number | undefined;
+  private recentFiles: string[] = [];
+  private recentEditedFiles: string[] = [];
+  private navHistory: NavPoint[] = [];
+  private navIndex = -1;
+  private navigatingHistory = false;
+  private lastEditLocation: NavPoint | null = null;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -135,6 +151,8 @@ export class QuickIdeaApp {
       onOptimizeImports: () => this.handleOptimizeImports(),
       onRename: () => this.handleRenameDialog(),
       onGenerate: () => this.handleGenerateDialog(),
+      onGoToLine: () => this.openGoToLineDialog(),
+      onQuickDoc: (line, col) => this.handleQuickDoc(line, col),
       onRunSymbol: (sym) => this.handleRunSymbol(sym),
     });
   }
@@ -231,6 +249,8 @@ export class QuickIdeaApp {
     if (!tab) return;
     store.state.activeTabPath = path;
     store.state.activeBlame = null;
+    this.touchRecentFile(this.recentFiles, path);
+
     this.ensureEditor();
     this.editor!.setDocument(
       tab.path,
@@ -241,12 +261,119 @@ export class QuickIdeaApp {
       tab.lineDiffs,
       (fix) => this.applyQuickFix(tab.path, fix),
     );
-    if (jumpLine) {
-      this.editor!.revealLine(jumpLine, jumpCol);
-    } else {
-      this.editor!.revealLine(tab.cursorLine, tab.cursorCol);
-    }
+    const targetLine = jumpLine || tab.cursorLine;
+    const targetCol = jumpLine ? jumpCol : tab.cursorCol;
+    this.editor!.revealLine(targetLine, targetCol);
+    this.recordNavPoint(path, targetLine, targetCol);
     store.emit();
+  }
+
+  private touchRecentFile(list: string[], path: string) {
+    const idx = list.indexOf(path);
+    if (idx >= 0) list.splice(idx, 1);
+    list.unshift(path);
+    if (list.length > 40) list.pop();
+  }
+
+  private recordNavPoint(path: string, line: number, col: number) {
+    if (this.navigatingHistory) return;
+    const cur = this.navHistory[this.navIndex];
+    if (cur && cur.path === path && Math.abs(cur.line - line) <= 3) {
+      cur.line = line;
+      cur.col = col;
+      return;
+    }
+    if (this.navIndex < this.navHistory.length - 1) {
+      this.navHistory = this.navHistory.slice(0, this.navIndex + 1);
+    }
+    this.navHistory.push({ path, line, col });
+    if (this.navHistory.length > 80) {
+      this.navHistory.shift();
+    }
+    this.navIndex = this.navHistory.length - 1;
+  }
+
+  private async navigateHistory(delta: -1 | 1) {
+    const nextIdx = this.navIndex + delta;
+    if (nextIdx < 0 || nextIdx >= this.navHistory.length) {
+      showToast(delta < 0 ? 'At oldest navigation location' : 'At newest navigation location');
+      return;
+    }
+    this.navIndex = nextIdx;
+    const pt = this.navHistory[nextIdx];
+    this.navigatingHistory = true;
+    try {
+      await this.openFile(pt.path, pt.line);
+      this.editor?.revealLine(pt.line, pt.col);
+    } finally {
+      this.navigatingHistory = false;
+    }
+  }
+
+  private async navigateLastEdit() {
+    if (!this.lastEditLocation) {
+      showToast('No recent edit location recorded yet');
+      return;
+    }
+    const pt = this.lastEditLocation;
+    await this.openFile(pt.path, pt.line);
+    this.editor?.revealLine(pt.line, pt.col);
+  }
+
+  private openRecentFilesDialog(editedOnly: boolean) {
+    const list = editedOnly
+      ? this.recentEditedFiles
+      : this.recentFiles.length
+        ? this.recentFiles
+        : store.state.tabs.map((t) => t.path);
+    openRecentFilesModal(
+      list,
+      editedOnly ? 'Recently Changed Files (Ctrl+Shift+E)' : 'Recent Files & Tool Windows (Ctrl+E)',
+      {
+        onOpenFile: (path) => this.openFile(path),
+        onOpenTool: (actionId) => this.executeAction(actionId),
+      },
+    );
+  }
+
+  private openFileStructureDialog() {
+    const tab = store.activeTab();
+    if (!tab) {
+      showToast('Open a source file first');
+      return;
+    }
+    openFileStructureModal(tab.name, tab.symbols, (line, col) => {
+      this.recordNavPoint(tab.path, tab.cursorLine, tab.cursorCol);
+      this.editor?.revealLine(line, col);
+      this.recordNavPoint(tab.path, line, col);
+    });
+  }
+
+  private openGoToLineDialog() {
+    const tab = store.activeTab();
+    if (!tab) return;
+    openGoToLineModal(tab.cursorLine, tab.cursorCol, (line, col) => {
+      this.recordNavPoint(tab.path, tab.cursorLine, tab.cursorCol);
+      this.editor?.revealLine(line, col);
+      this.recordNavPoint(tab.path, line, col);
+    });
+  }
+
+  private async handleQuickDoc(line: number, col: number) {
+    const tab = store.activeTab();
+    if (!tab) return;
+    try {
+      const info = await api.hover(tab.path, tab.content, line, col);
+      if (!info) {
+        showToast('No documentation found for symbol under cursor');
+        return;
+      }
+      openQuickDocModal(info, (path, targetLine) => {
+        this.openFile(path, targetLine);
+      });
+    } catch (err) {
+      showToast(String(err), 'error');
+    }
   }
 
   private closeTab(path: string) {
@@ -272,6 +399,8 @@ export class QuickIdeaApp {
     const tab = store.activeTab();
     if (!tab) return;
     tab.content = content;
+    this.lastEditLocation = { path: tab.path, line: tab.cursorLine, col: tab.cursorCol };
+    this.touchRecentFile(this.recentEditedFiles, tab.path);
     this.renderTabsBar();
 
     // Debounced live zero-plugin diagnostics as you type!
@@ -293,8 +422,12 @@ export class QuickIdeaApp {
   private handleCursorChange(line: number, col: number) {
     const tab = store.activeTab();
     if (!tab) return;
+    const prevLine = tab.cursorLine;
     tab.cursorLine = line;
     tab.cursorCol = col;
+    if (Math.abs(line - prevLine) > 6) {
+      this.recordNavPoint(tab.path, line, col);
+    }
     this.renderStatusBar();
 
     // Debounced inline Git Blame on current line (replaces GitToolBox plugin!)
@@ -662,6 +795,24 @@ export class QuickIdeaApp {
         if (build) this.startRunConfig(build);
         break;
       }
+      case 'nav.recent_files':
+        this.openRecentFilesDialog(false);
+        break;
+      case 'nav.file_structure':
+        this.openFileStructureDialog();
+        break;
+      case 'nav.goto_line':
+        this.openGoToLineDialog();
+        break;
+      case 'nav.back':
+        this.navigateHistory(-1);
+        break;
+      case 'nav.forward':
+        this.navigateHistory(1);
+        break;
+      case 'nav.last_edit':
+        this.navigateLastEdit();
+        break;
       case 'editor.format':
         this.handleFormatCode();
         break;
@@ -1189,18 +1340,43 @@ export class QuickIdeaApp {
       }
 
       const mod = e.ctrlKey || e.metaKey;
-      if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
+      const key = e.key.toLowerCase();
+      if (mod && e.shiftKey && !e.altKey && (key === 'f' || key === 'r')) {
         e.preventDefault();
         openFindInFilesModal(this.searchHandlers());
-      } else if (mod && e.shiftKey && e.key.toLowerCase() === 'a') {
+      } else if (mod && e.shiftKey && !e.altKey && key === 'a') {
         e.preventDefault();
         openSearchEverywhereModal('actions', this.searchHandlers());
-      } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'n') {
+      } else if (mod && e.altKey && e.shiftKey && key === 'n') {
+        e.preventDefault();
+        openSearchEverywhereModal('symbols', this.searchHandlers());
+      } else if (mod && !e.shiftKey && !e.altKey && key === 'n') {
         e.preventDefault();
         openSearchEverywhereModal('classes', this.searchHandlers());
-      } else if (mod && e.shiftKey && e.key.toLowerCase() === 'n') {
+      } else if (mod && e.shiftKey && !e.altKey && key === 'n') {
         e.preventDefault();
         openSearchEverywhereModal('files', this.searchHandlers());
+      } else if (mod && !e.shiftKey && !e.altKey && key === 'e') {
+        e.preventDefault();
+        this.openRecentFilesDialog(false);
+      } else if (mod && e.shiftKey && !e.altKey && key === 'e') {
+        e.preventDefault();
+        this.openRecentFilesDialog(true);
+      } else if (mod && !e.shiftKey && !e.altKey && e.key === 'F12') {
+        e.preventDefault();
+        this.openFileStructureDialog();
+      } else if (mod && e.altKey && !e.shiftKey && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        this.navigateHistory(-1);
+      } else if (mod && e.altKey && !e.shiftKey && e.key === 'ArrowRight') {
+        e.preventDefault();
+        this.navigateHistory(1);
+      } else if (mod && e.shiftKey && !e.altKey && e.key === 'Backspace') {
+        e.preventDefault();
+        this.navigateLastEdit();
+      } else if (mod && !e.shiftKey && !e.altKey && key === 'g') {
+        e.preventDefault();
+        this.openGoToLineDialog();
       } else if (mod && e.key === 'F10') {
         e.preventDefault();
         this.handleManualHotReload();

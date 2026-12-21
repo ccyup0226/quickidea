@@ -74,12 +74,13 @@ export function openSearchEverywhereModal(initialScope: string, h: SearchModalHa
   const activate = (idx: number) => {
     const item = items[idx];
     if (!item) return;
-    closeExistingModal();
-    if (item.action_id) {
-      h.onExecuteAction(item.action_id);
-    } else if (item.path) {
-      h.onJumpTo(item.path, item.line || 1, item.col || 1);
-    }
+    closeModalAndRun(() => {
+      if (item.action_id) {
+        h.onExecuteAction(item.action_id);
+      } else if (item.path) {
+        h.onJumpTo(item.path, item.line || 1, item.col || 1);
+      }
+    });
   };
 
   const fetchItems = async () => {
@@ -109,6 +110,7 @@ export function openSearchEverywhereModal(initialScope: string, h: SearchModalHa
 
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      e.preventDefault();
       closeExistingModal();
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -120,6 +122,7 @@ export function openSearchEverywhereModal(initialScope: string, h: SearchModalHa
       renderResults();
     } else if (e.key === 'Enter') {
       e.preventDefault();
+      e.stopPropagation();
       activate(selectedIdx);
     }
   });
@@ -222,6 +225,51 @@ export function openFindInFilesModal(h: SearchModalHandlers) {
 
 export function closeExistingModal() {
   document.getElementById('qi-modal-backdrop')?.remove();
+}
+
+/**
+ * Close modal immediately, suppress any trailing Enter keypress/beforeinput events
+ * from leaking into a freshly focused CodeMirror editor, and run the jump action after keyup.
+ */
+export function closeModalAndRun(fn: () => void) {
+  closeExistingModal();
+  let ran = false;
+
+  const blockEnter = (ev: Event) => {
+    const ke = ev as KeyboardEvent;
+    const ie = ev as InputEvent;
+    if (
+      ke.key === 'Enter' ||
+      ie.inputType === 'insertLineBreak' ||
+      ie.inputType === 'insertParagraph'
+    ) {
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+  };
+
+  const finish = () => {
+    if (ran) return;
+    ran = true;
+    window.removeEventListener('keyup', onKeyUp, true);
+    fn();
+    setTimeout(() => {
+      window.removeEventListener('keypress', blockEnter, true);
+      window.removeEventListener('beforeinput', blockEnter, true);
+    }, 60);
+  };
+
+  const onKeyUp = (ev: KeyboardEvent) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      finish();
+    }
+  };
+
+  window.addEventListener('keypress', blockEnter, true);
+  window.addEventListener('beforeinput', blockEnter, true);
+  window.addEventListener('keyup', onKeyUp, true);
+  setTimeout(finish, 45);
 }
 
 function escapeHtml(s: string): string {

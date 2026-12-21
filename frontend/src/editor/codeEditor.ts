@@ -4,7 +4,16 @@ import {
   CompletionContext,
   CompletionResult,
 } from '@codemirror/autocomplete';
-import { defaultKeymap, history, historyKeymap, indentWithTab, toggleComment } from '@codemirror/commands';
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+  moveLineDown,
+  moveLineUp,
+  toggleBlockComment,
+  toggleComment,
+} from '@codemirror/commands';
 import { css } from '@codemirror/lang-css';
 import { go } from '@codemirror/lang-go';
 import { html } from '@codemirror/lang-html';
@@ -25,8 +34,13 @@ import {
   LanguageSupport,
   syntaxHighlighting,
 } from '@codemirror/language';
-import { Diagnostic as CmDiagnostic, setDiagnostics } from '@codemirror/lint';
-import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
+import {
+  Diagnostic as CmDiagnostic,
+  nextDiagnostic,
+  previousDiagnostic,
+  setDiagnostics,
+} from '@codemirror/lint';
+import { highlightSelectionMatches, openSearchPanel, searchKeymap } from '@codemirror/search';
 import { Compartment, EditorState, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import {
   Decoration,
@@ -57,6 +71,8 @@ export interface EditorCallbacks {
   onOptimizeImports: () => void;
   onRename: () => void;
   onGenerate: () => void;
+  onGoToLine: () => void;
+  onQuickDoc: (line: number, col: number) => void;
   onRunSymbol: (sym: IndexedSymbol) => void;
 }
 
@@ -220,6 +236,7 @@ export class QuickCodeEditor {
   private langCompartment = new Compartment();
   private currentPath = '';
   private suppressChange = false;
+  private selectionHistory: { from: number; to: number }[] = [];
   private callbacks: EditorCallbacks;
 
   constructor(parent: HTMLElement, callbacks: EditorCallbacks) {
@@ -314,14 +331,53 @@ export class QuickCodeEditor {
         },
       },
       {
-        // Classic IntelliJ Ctrl+D: Duplicate current line
-        key: 'Mod-d',
+        // Classic IntelliJ Ctrl+G: Go to Line:Column
+        key: 'Mod-g',
+        run: () => {
+          callbacks.onGoToLine();
+          return true;
+        },
+      },
+      {
+        // Classic IntelliJ Ctrl+Q: Quick Documentation
+        key: 'Mod-q',
         run: (v) => {
           const pos = v.state.selection.main.head;
           const l = v.state.doc.lineAt(pos);
+          callbacks.onQuickDoc(l.number, pos - l.from + 1);
+          return true;
+        },
+      },
+      {
+        // Classic IntelliJ Ctrl+R: Replace in File (focus replace input)
+        key: 'Mod-r',
+        run: (v) => {
+          openSearchPanel(v);
+          setTimeout(() => {
+            const replaceInput = v.dom.querySelector<HTMLInputElement>('input[name="replace"]');
+            replaceInput?.focus();
+            replaceInput?.select();
+          }, 20);
+          return true;
+        },
+      },
+      {
+        // Classic IntelliJ Ctrl+D: Duplicate selection or current line
+        key: 'Mod-d',
+        run: (v) => {
+          const sel = v.state.selection.main;
+          if (!sel.empty) {
+            const selected = v.state.doc.sliceString(sel.from, sel.to);
+            v.dispatch({
+              changes: { from: sel.to, insert: selected },
+              selection: { anchor: sel.to, head: sel.to + selected.length },
+            });
+            return true;
+          }
+          const l = v.state.doc.lineAt(sel.head);
           v.dispatch({
             changes: { from: l.to, insert: '\n' + l.text },
-            selection: { anchor: l.to + 1 + (pos - l.from) },
+            selection: { anchor: l.to + 1 + (sel.head - l.from) },
           });
           return true;
         },
@@ -339,8 +395,226 @@ export class QuickCodeEditor {
         },
       },
       {
+        // Classic IntelliJ Ctrl+Shift+Up / Alt+Shift+Up: Move line/statement up
+        key: 'Mod-Shift-ArrowUp',
+        run: moveLineUp,
+      },
+      {
+        key: 'Alt-Shift-ArrowUp',
+        run: moveLineUp,
+      },
+      {
+        // Classic IntelliJ Ctrl+Shift+Down / Alt+Shift+Down: Move line/statement down
+        key: 'Mod-Shift-ArrowDown',
+        run: moveLineDown,
+      },
+      {
+        key: 'Alt-Shift-ArrowDown',
+        run: moveLineDown,
+      },
+      {
+        // Classic IntelliJ Shift+Enter: Start new indented line below without splitting current line
+        key: 'Shift-Enter',
+        run: (v) => {
+          const l = v.state.doc.lineAt(v.state.selection.main.head);
+          const indent = l.text.match(/^(\s*)/)?.[1] || '';
+          const extra = l.text.trimEnd().endsWith('{') ? '    ' : '';
+          const insert = '\n' + indent + extra;
+          v.dispatch({
+            changes: { from: l.to, insert },
+            selection: { anchor: l.to + insert.length },
+          });
+          return true;
+        },
+      },
+      {
+        // Classic IntelliJ Ctrl+Alt+Enter: Start new indented line above
+        key: 'Mod-Alt-Enter',
+        run: (v) => {
+          const l = v.state.doc.lineAt(v.state.selection.main.head);
+          const indent = l.text.match(/^(\s*)/)?.[1] || '';
+          v.dispatch({
+            changes: { from: l.from, insert: indent + '\n' },
+            selection: { anchor: l.from + indent.length },
+          });
+          return true;
+        },
+      },
+      {
+        // Classic IntelliJ Ctrl+Shift+Enter: Complete Current Statement (add ; or { })
+        key: 'Mod-Shift-Enter',
+        run: (v) => {
+          const l = v.state.doc.lineAt(v.state.selection.main.head);
+          const trimmed = l.text.trim();
+          const indent = l.text.match(/^(\s*)/)?.[1] || '';
+          if (!trimmed) return false;
+
+          const isBlockHeader =
+            /^(if|for|while|switch|try|catch|finally|else|public|private|protected|class|interface|record|enum)\b/.test(
+              trimmed,
+            ) && !trimmed.endsWith(';') && !trimmed.endsWith('{');
+
+          if (isBlockHeader) {
+            const closeParen =
+              /^(if|for|while|switch|catch)\s*\(/.test(trimmed) && !trimmed.endsWith(')')
+                ? ')'
+                : '';
+            const suffix = `${closeParen} {\n${indent}    \n${indent}}`;
+            const cursorPos = l.to + closeParen.length + 3 + indent.length + 4;
+            v.dispatch({
+              changes: { from: l.to, insert: suffix },
+              selection: { anchor: cursorPos },
+            });
+            return true;
+          }
+
+          if (!trimmed.endsWith(';') && !trimmed.endsWith('{') && !trimmed.endsWith('}')) {
+            const insert = `;\n${indent}`;
+            v.dispatch({
+              changes: { from: l.to, insert },
+              selection: { anchor: l.to + insert.length },
+            });
+            return true;
+          }
+
+          const insert = `\n${indent}`;
+          v.dispatch({
+            changes: { from: l.to, insert },
+            selection: { anchor: l.to + insert.length },
+          });
+          return true;
+        },
+      },
+      {
+        // Classic IntelliJ Ctrl+Shift+U: Toggle UPPERCASE / lowercase
+        key: 'Mod-Shift-u',
+        run: (v) => {
+          const sel = v.state.selection.main;
+          let from = sel.from;
+          let to = sel.to;
+          if (sel.empty) {
+            const l = v.state.doc.lineAt(sel.head);
+            const rel = sel.head - l.from;
+            const isId = (c: string) => /[A-Za-z0-9_$]/.test(c);
+            let s = rel;
+            let e = rel;
+            while (s > 0 && isId(l.text[s - 1])) s--;
+            while (e < l.text.length && isId(l.text[e])) e++;
+            from = l.from + s;
+            to = l.from + e;
+          }
+          if (from === to) return false;
+          const text = v.state.doc.sliceString(from, to);
+          const next = text === text.toUpperCase() ? text.toLowerCase() : text.toUpperCase();
+          v.dispatch({
+            changes: { from, to, insert: next },
+            selection: { anchor: from, head: to },
+          });
+          return true;
+        },
+      },
+      {
+        // Classic IntelliJ Ctrl+W: Semantic Extend Selection
+        key: 'Mod-w',
+        run: (v) => {
+          const sel = v.state.selection.main;
+          const next = computeExpandedSelection(v.state.doc.toString(), sel.from, sel.to);
+          if (next.from === sel.from && next.to === sel.to) return true;
+          this.selectionHistory.push({ from: sel.from, to: sel.to });
+          v.dispatch({ selection: { anchor: next.from, head: next.to } });
+          return true;
+        },
+      },
+      {
+        // Classic IntelliJ Ctrl+Shift+W: Shrink Selection
+        key: 'Mod-Shift-w',
+        run: (v) => {
+          const prev = this.selectionHistory.pop();
+          if (!prev) return true;
+          const max = v.state.doc.length;
+          v.dispatch({
+            selection: { anchor: Math.min(prev.from, max), head: Math.min(prev.to, max) },
+          });
+          return true;
+        },
+      },
+      {
+        // Classic IntelliJ Ctrl+Alt+V: Extract Local Variable
+        key: 'Mod-Alt-v',
+        run: (v) => {
+          const sel = v.state.selection.main;
+          const l = v.state.doc.lineAt(sel.from);
+          const indent = l.text.match(/^(\s*)/)?.[1] || '';
+          const isJsTs = /\.(ts|tsx|js|jsx)$/.test(this.currentPath);
+          const kw = isJsTs ? 'const' : 'var';
+
+          let exprFrom = sel.from;
+          let exprTo = sel.to;
+          if (sel.empty) {
+            const trimmed = l.text.trim();
+            if (!trimmed || trimmed.startsWith('return ') === false) {
+              showToast('Select an expression (or place cursor on a return line) to extract variable', 'info');
+              return true;
+            }
+            const retIdx = l.text.indexOf('return ');
+            exprFrom = l.from + retIdx + 7;
+            exprTo = l.text.trimEnd().endsWith(';') ? l.from + l.text.trimEnd().length - 1 : l.to;
+          }
+
+          const expr = v.state.doc.sliceString(exprFrom, exprTo).trim();
+          if (!expr) return false;
+          const varName = 'extracted';
+          const decl = `${indent}${kw} ${varName} = ${expr};\n`;
+          v.dispatch({
+            changes: [
+              { from: l.from, to: l.from, insert: decl },
+              { from: exprFrom, to: exprTo, insert: varName },
+            ],
+            selection: {
+              anchor: l.from + indent.length + kw.length + 1,
+              head: l.from + indent.length + kw.length + 1 + varName.length,
+            },
+          });
+          showToast(`Extracted local variable '${varName}' (Ctrl+Alt+V)`, 'success');
+          return true;
+        },
+      },
+      {
+        // Classic IntelliJ Ctrl+Shift+J: Smart Join Lines
+        key: 'Mod-Shift-j',
+        run: (v) => {
+          const l = v.state.doc.lineAt(v.state.selection.main.head);
+          if (l.number >= v.state.doc.lines) return true;
+          const nextLine = v.state.doc.line(l.number + 1);
+          const joiner = l.text.trimEnd().length > 0 && nextLine.text.trimStart().length > 0 ? ' ' : '';
+          const leadSpaces = nextLine.text.length - nextLine.text.trimStart().length;
+          const trailSpaces = l.text.length - l.text.trimEnd().length;
+          v.dispatch({
+            changes: {
+              from: l.to - trailSpaces,
+              to: nextLine.from + leadSpaces,
+              insert: joiner,
+            },
+          });
+          return true;
+        },
+      },
+      {
+        // Classic IntelliJ F2 / Shift+F2: Next / Previous Highlighted Error
+        key: 'F2',
+        run: nextDiagnostic,
+      },
+      {
+        key: 'Shift-F2',
+        run: previousDiagnostic,
+      },
+      {
         key: 'Mod-/',
         run: toggleComment,
+      },
+      {
+        key: 'Mod-Shift-/',
+        run: toggleBlockComment,
       },
     ]);
 
@@ -578,6 +852,129 @@ export class QuickCodeEditor {
   }
 }
 
+function computeExpandedSelection(doc: string, from: number, to: number): { from: number; to: number } {
+  const len = doc.length;
+  const isWord = (c: string) => /[A-Za-z0-9_$]/.test(c);
+
+  // 1. Expand to identifier word under cursor
+  let ws = from;
+  let we = to;
+  while (ws > 0 && isWord(doc[ws - 1])) ws--;
+  while (we < len && isWord(doc[we])) we++;
+  if (ws < from || we > to) {
+    return { from: ws, to: we };
+  }
+
+  // 2. Expand to enclosing string literal or dotted expression (e.g. a.b.c)
+  let exprS = from;
+  let exprE = to;
+  const isExprChar = (c: string) => /[A-Za-z0-9_$.]/.test(c);
+  while (exprS > 0 && isExprChar(doc[exprS - 1])) exprS--;
+  while (exprE < len && isExprChar(doc[exprE])) exprE++;
+  if (exprS < from || exprE > to) {
+    return { from: exprS, to: exprE };
+  }
+
+  // 3. Expand to smallest enclosing delimiter pair (), [], {}, "", ''
+  const pairs: [string, string][] = [
+    ['"', '"'],
+    ["'", "'"],
+    ['(', ')'],
+    ['[', ']'],
+    ['{', '}'],
+  ];
+  let best: { from: number; to: number } | null = null;
+  for (const [open, close] of pairs) {
+    if (open === close) {
+      const lineStart = doc.lastIndexOf('\n', from - 1) + 1;
+      const lineEnd = doc.indexOf('\n', to);
+      const endBound = lineEnd === -1 ? len : lineEnd;
+      let left = -1;
+      for (let i = from - 1; i >= lineStart; i--) {
+        if (doc[i] === open && doc[i - 1] !== '\\') {
+          left = i;
+          break;
+        }
+      }
+      if (left >= 0) {
+        let right = -1;
+        for (let i = to; i < endBound; i++) {
+          if (doc[i] === close && doc[i - 1] !== '\\') {
+            right = i + 1;
+            break;
+          }
+        }
+        if (right > to) {
+          const innerFrom = left + 1;
+          const innerTo = right - 1;
+          const candidate =
+            from > innerFrom || to < innerTo
+              ? { from: innerFrom, to: innerTo }
+              : { from: left, to: right };
+          if (!best || candidate.to - candidate.from < best.to - best.from) {
+            best = candidate;
+          }
+        }
+      }
+    } else {
+      let depth = 0;
+      let left = -1;
+      for (let i = from - 1; i >= 0; i--) {
+        if (doc[i] === close) depth++;
+        else if (doc[i] === open) {
+          if (depth === 0) {
+            left = i;
+            break;
+          }
+          depth--;
+        }
+      }
+      if (left >= 0) {
+        depth = 0;
+        let right = -1;
+        for (let i = to; i < len; i++) {
+          if (doc[i] === open) depth++;
+          else if (doc[i] === close) {
+            if (depth === 0) {
+              right = i + 1;
+              break;
+            }
+            depth--;
+          }
+        }
+        if (right > to) {
+          const innerFrom = left + 1;
+          const innerTo = right - 1;
+          const candidate =
+            from > innerFrom || to < innerTo
+              ? { from: innerFrom, to: innerTo }
+              : { from: left, to: right };
+          if (!best || candidate.to - candidate.from < best.to - best.from) {
+            best = candidate;
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Also consider trimmed current line if smaller than outer block
+  const lineStart = doc.lastIndexOf('\n', from - 1) + 1;
+  const rawLineEnd = doc.indexOf('\n', to);
+  const lineEnd = rawLineEnd === -1 ? len : rawLineEnd;
+  let trimS = lineStart;
+  while (trimS < lineEnd && (doc[trimS] === ' ' || doc[trimS] === '\t')) trimS++;
+  if ((trimS < from || lineEnd > to) && (!best || lineEnd - trimS < best.to - best.from)) {
+    return { from: trimS, to: lineEnd };
+  }
+  if (best && (best.from < from || best.to > to)) {
+    return best;
+  }
+  if (lineStart < from || lineEnd > to) {
+    return { from: lineStart, to: lineEnd };
+  }
+  return { from: 0, to: len };
+}
+
 function findJavaImportInsertOffset(doc: string): number {
   const lines = doc.split('\n');
   let offset = 0;
@@ -599,3 +996,4 @@ function escapeHtml(s: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 }
+
