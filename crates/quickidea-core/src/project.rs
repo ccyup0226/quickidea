@@ -495,8 +495,8 @@ pub fn discover_toolchains() -> Vec<ToolchainInfo> {
                     .map(|&(name, bin, args, category)| {
                         s.spawn(move || {
                             let binary_path = which_binary(bin);
-                            let (available, version) = if binary_path.is_some() {
-                                match Command::new(bin).args(args).output() {
+                            let (available, version) = if let Some(ref resolved) = binary_path {
+                                match Command::new(resolved).args(args).output() {
                                     Ok(out) => {
                                         let raw = if !out.stdout.is_empty() {
                                             String::from_utf8_lossy(&out.stdout).to_string()
@@ -538,16 +538,18 @@ pub fn discover_toolchains() -> Vec<ToolchainInfo> {
 pub fn which_binary(bin: &str) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let cand = dir.join(format!("{}.{}", bin, ext));
+                if cand.is_file() {
+                    return Some(cand.to_string_lossy().to_string());
+                }
+            }
+        }
         let candidate = dir.join(bin);
         if candidate.is_file() {
             return Some(candidate.to_string_lossy().to_string());
-        }
-        #[cfg(windows)]
-        {
-            let exe = dir.join(format!("{}.exe", bin));
-            if exe.is_file() {
-                return Some(exe.to_string_lossy().to_string());
-            }
         }
     }
     None

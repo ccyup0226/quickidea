@@ -4,6 +4,7 @@ members = [
     "crates/quickidea-core",
     "crates/quickidea-server",
 ]
+exclude = ["src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

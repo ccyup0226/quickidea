@@ -32,11 +32,21 @@ pub struct QuickIdeaEngine {
     pub metrics: MetricsCollector,
 }
 
+fn normalize_root(path: PathBuf) -> PathBuf {
+    let canonical = path.canonicalize().unwrap_or(path);
+    #[cfg(windows)]
+    {
+        let s = canonical.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    canonical
+}
+
 impl QuickIdeaEngine {
     pub fn new(workspace_root: PathBuf) -> Result<Self> {
-        let canonical = workspace_root
-            .canonicalize()
-            .unwrap_or(workspace_root);
+        let canonical = normalize_root(workspace_root);
         let index = WorkspaceIndex::build(&canonical);
         Ok(Self {
             root: RwLock::new(canonical),
@@ -55,7 +65,7 @@ impl QuickIdeaEngine {
         if !new_root.is_dir() {
             return Err(anyhow!("Workspace directory does not exist: {}", new_root.display()));
         }
-        let canonical = new_root.canonicalize().unwrap_or(new_root);
+        let canonical = normalize_root(new_root);
         let new_index = WorkspaceIndex::build(&canonical);
         *self.root.write().await = canonical;
         *self.index.write().await = new_index;

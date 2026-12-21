@@ -825,7 +825,9 @@ impl RunManager {
         } else {
             root.join(&config.cwd)
         };
-        let mut cmd = Command::new(&config.command);
+        let resolved_cmd = crate::project::which_binary(&config.command)
+            .unwrap_or_else(|| config.command.clone());
+        let mut cmd = Command::new(&resolved_cmd);
         cmd.current_dir(&cwd)
             .args(&config.args)
             .stdout(Stdio::piped())

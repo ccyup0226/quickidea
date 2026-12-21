@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use tauri::Manager;
+use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -9,12 +9,16 @@ pub fn run() {
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| {
-            let demo = cwd.join("examples/spring-demo");
-            if demo.is_dir() {
-                demo
-            } else {
-                cwd
-            }
+            let candidates = [
+                cwd.join("examples/spring-demo"),
+                cwd.parent()
+                    .map(|p| p.join("examples/spring-demo"))
+                    .unwrap_or_default(),
+            ];
+            candidates
+                .into_iter()
+                .find(|p| p.is_dir())
+                .unwrap_or(cwd)
         });
 
     // Boot embedded Rust IDE core on an ephemeral loopback port before opening WebView.
@@ -47,9 +51,14 @@ pub fn run() {
 
     tauri::Builder::default()
         .setup(move |app| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.eval(&init_script);
-            }
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+                .title("QuickIDEA — Zero-Plugin Fast IDE")
+                .inner_size(1440.0, 900.0)
+                .min_inner_size(1024.0, 640.0)
+                .resizable(true)
+                .center()
+                .initialization_script(&init_script)
+                .build()?;
             Ok(())
         })
         .run(tauri::generate_context!())
