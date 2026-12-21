@@ -32,6 +32,7 @@ pub fn api_router(engine: SharedEngine) -> Router {
         .route("/project", get(get_project))
         .route("/workspace/open", post(open_workspace))
         .route("/workspace/reindex", post(reindex_workspace))
+        .route("/fs/browse", get(fs_browse))
         .route("/files/tree", get(get_file_tree))
         .route("/files/read", get(read_file))
         .route("/files/write", post(write_file))
@@ -112,6 +113,22 @@ async fn reindex_workspace(State(engine): State<SharedEngine>) -> Json<IndexStat
 }
 
 #[derive(Deserialize)]
+struct BrowseQuery {
+    path: Option<String>,
+}
+
+async fn fs_browse(Query(q): Query<BrowseQuery>) -> impl IntoResponse {
+    let target = q.path;
+    let res = tokio::task::spawn_blocking(move || workspace::browse_directories(target.as_deref()))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match res {
+        Ok(listing) => Ok(Json(listing)),
+        Err(e) => Err(err_resp(StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
 struct TreeQuery {
     compact: Option<bool>,
 }
@@ -141,7 +158,14 @@ async fn read_file(
             let symbols = engine.file_symbols(&q.path).await;
             let diagnostics = engine.diagnose_file(&q.path, &content).await;
             let root = engine.workspace_root().await;
-            let line_diffs = git::git_line_diffs(&root, &q.path);
+            let rel_for_git = q.path.clone();
+            let line_diffs = if git::has_git_repo(&root) {
+                tokio::task::spawn_blocking(move || git::git_line_diffs(&root, &rel_for_git))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             Ok(Json(serde_json::json!({
                 "path": q.path,
                 "language": lang,
@@ -504,7 +528,16 @@ async fn handle_run_socket(engine: SharedEngine, run_id: String, mut socket: Web
 
 async fn git_status(State(engine): State<SharedEngine>) -> Json<GitStatusResponse> {
     let root = engine.workspace_root().await;
-    Json(git::git_status(&root))
+    let res = tokio::task::spawn_blocking(move || git::git_status(&root))
+        .await
+        .unwrap_or(GitStatusResponse {
+            is_repo: false,
+            branch: "no-git".to_string(),
+            branches: vec![],
+            changes: vec![],
+            recent_commits: vec![],
+        });
+    Json(res)
 }
 
 #[derive(Deserialize)]
@@ -686,8 +719,7 @@ async fn http_send(Json(spec): Json<HttpRequestSpec>) -> impl IntoResponse {
 }
 
 async fn db_list(State(engine): State<SharedEngine>) -> Json<Vec<String>> {
-    let root = engine.workspace_root().await;
-    Json(database::discover_sqlite_databases(&root))
+    Json(engine.discover_databases().await)
 }
 
 #[derive(Deserialize)]

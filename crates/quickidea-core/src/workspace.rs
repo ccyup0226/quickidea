@@ -77,29 +77,63 @@ pub fn build_file_tree(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| root.to_string_lossy().to_string());
 
-    let mut node = build_dir_node(root, root, &root_name, git_statuses, 0)?;
+    let mut remaining = 15_000usize;
+    let mut node = build_dir_node(root, root, &root_name, git_statuses, 0, &mut remaining)?;
     if compact_packages {
         compact_java_packages(&mut node);
     }
     Ok(node)
 }
 
-fn should_skip_dir(name: &str) -> bool {
+pub fn should_skip_dir(name: &str) -> bool {
     matches!(
         name,
         ".git"
+            | ".svn"
+            | ".hg"
             | "target"
             | "node_modules"
             | ".idea"
+            | ".vscode"
             | ".quickidea"
             | ".quickidea-out"
             | "build"
             | ".gradle"
+            | ".mvn"
+            | "out"
+            | "bin"
+            | "obj"
+            | "logs"
+            | "log"
+            | "vendor"
             | "__pycache__"
             | ".venv"
+            | "venv"
             | "dist"
             | ".next"
+            | ".nuxt"
+            | ".cache"
+            | ".parcel-cache"
+            | ".turbo"
+            | "coverage"
+            | "tmp"
+            | "temp"
     )
+}
+
+pub fn should_skip_index_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_lowercase();
+    lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".bundle.js")
+        || lower.ends_with(".map")
+        || matches!(
+            lower.as_str(),
+            "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" | "cargo.lock"
+        )
 }
 
 fn build_dir_node(
@@ -108,11 +142,12 @@ fn build_dir_node(
     name: &str,
     git_statuses: &HashMap<String, String>,
     depth: usize,
+    remaining: &mut usize,
 ) -> Result<FileNode> {
     let rel = to_rel_path(root, dir);
     let mut children = Vec::new();
 
-    if depth < 14 {
+    if depth < 12 && *remaining > 0 {
         let mut entries: Vec<_> = fs::read_dir(dir)
             .with_context(|| format!("Failed to read directory {}", dir.display()))?
             .filter_map(|e| e.ok())
@@ -127,6 +162,9 @@ fn build_dir_node(
         });
 
         for entry in entries {
+            if *remaining == 0 {
+                break;
+            }
             let file_name = entry.file_name().to_string_lossy().to_string();
             let path = entry.path();
             let ft = match entry.file_type() {
@@ -140,12 +178,13 @@ fn build_dir_node(
                 if should_skip_dir(&file_name) {
                     continue;
                 }
-                if let Ok(child) = build_dir_node(root, &path, &file_name, git_statuses, depth + 1) {
+                *remaining = remaining.saturating_sub(1);
+                if let Ok(child) = build_dir_node(root, &path, &file_name, git_statuses, depth + 1, remaining) {
                     children.push(child);
                 }
             } else {
+                *remaining = remaining.saturating_sub(1);
                 let child_rel = to_rel_path(root, &path);
-                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 let extension = path.extension().map(|e| e.to_string_lossy().to_string());
                 let language = detect_language(&path);
                 let git_status = git_statuses.get(&child_rel).cloned();
@@ -155,7 +194,7 @@ fn build_dir_node(
                     is_dir: false,
                     extension,
                     language,
-                    size_bytes,
+                    size_bytes: 0,
                     git_status,
                     children: Vec::new(),
                 });
@@ -425,4 +464,98 @@ pub fn find_in_files(
     }
 
     Ok(matches)
+}
+
+/// Fast local directory browser for the Open Project dialog (supports Windows drives & Unix paths).
+pub fn browse_directories(path: Option<&str>) -> Result<crate::models::DirBrowseResponse> {
+    use crate::models::{DirBrowseEntry, DirBrowseResponse};
+
+    let trimmed = path.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        #[cfg(windows)]
+        {
+            let mut entries = Vec::new();
+            for letter in b'A'..=b'Z' {
+                let drive = format!("{}:\\", letter as char);
+                let p = PathBuf::from(&drive);
+                if p.exists() {
+                    entries.push(DirBrowseEntry {
+                        name: drive.clone(),
+                        path: drive,
+                        is_project: false,
+                    });
+                }
+            }
+            return Ok(DirBrowseResponse {
+                current: String::new(),
+                parent: None,
+                entries,
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+            return browse_directories(Some(&home));
+        }
+    }
+
+    let dir = PathBuf::from(trimmed);
+    if !dir.is_dir() {
+        return Err(anyhow!("Directory does not exist: {}", trimmed));
+    }
+
+    let parent = dir
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                Some(String::new())
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        });
+
+    let mut entries = Vec::new();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "$RECYCLE.BIN" || name == "System Volume Information" {
+                continue;
+            }
+            let full = entry.path();
+            let is_project = full.join("pom.xml").exists()
+                || full.join("build.gradle").exists()
+                || full.join("build.gradle.kts").exists()
+                || full.join("package.json").exists()
+                || full.join("Cargo.toml").exists()
+                || full.join("go.mod").exists()
+                || full.join("pyproject.toml").exists()
+                || full.join(".git").exists();
+            entries.push(DirBrowseEntry {
+                name,
+                path: full.to_string_lossy().to_string(),
+                is_project,
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_project
+            .cmp(&a.is_project)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    entries.truncate(300);
+
+    Ok(DirBrowseResponse {
+        current: dir.to_string_lossy().to_string(),
+        parent,
+        entries,
+    })
 }

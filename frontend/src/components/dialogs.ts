@@ -1,4 +1,5 @@
-import { Diagnostic, HoverInfo, IndexedSymbol, QuickFix } from '../api/client';
+import { api, Diagnostic, HoverInfo, IndexedSymbol, QuickFix } from '../api/client';
+import { loadRecentWorkspaces } from '../state/store';
 import { closeExistingModal, closeModalAndRun } from './searchEverywhere';
 
 export function openQuickFixModal(
@@ -240,45 +241,262 @@ export function openWorkspaceModal(currentRoot: string, onOpen: (path: string) =
   const backdrop = document.createElement('div');
   backdrop.className = 'modal-backdrop';
   backdrop.id = 'qi-modal-backdrop';
+
+  let browseCurrent = currentRoot;
+  let browseParent: string | null = null;
+  let browseEntries: { name: string; path: string; is_project: boolean }[] = [];
+  let loadingBrowse = false;
+  let browseErr = '';
+
+  const recents = loadRecentWorkspaces().filter((p) => p !== currentRoot);
+
   backdrop.innerHTML = `
-    <div class="modal-card compact">
+    <div class="modal-card" style="width:620px;max-width:92vw;">
       <div class="modal-head">
         <span style="font-weight:600;color:var(--text-bright);">Open Project / Switch Workspace</span>
         <span class="kbd">ESC</span>
       </div>
-      <div class="modal-body-pad">
-        <label style="font-size:12px;color:var(--text-secondary);">Local Project Directory Path</label>
-        <input class="qi-input mono" id="ws-path-input" value="${escapeAttr(currentRoot)}" />
-        <div style="font-size:11.5px;color:var(--text-secondary);">
-          QuickIDEA automatically detects Maven, Gradle, Spring Boot, Node/TS, Rust, Python & Go with zero plugin setup.
+      <div class="modal-body-pad" style="gap:10px;">
+        <div>
+          <label style="font-size:12px;color:var(--text-secondary);display:block;margin-bottom:4px;">Project Path (直接输入路径或下方点选文件夹)</label>
+          <div style="display:flex;gap:6px;">
+            <input class="qi-input mono" id="ws-path-input" style="flex:1;" value="${escapeAttr(currentRoot)}" placeholder="D:\\work\\code\\my-project" />
+            <button class="qi-btn" id="btn-ws-go" title="Browse this path">Browse</button>
+          </div>
+        </div>
+        ${
+          recents.length
+            ? `<div>
+                 <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">Recent Projects</div>
+                 <div class="recent-ws-list">
+                   ${recents
+                     .slice(0, 5)
+                     .map(
+                       (r) =>
+                         `<button class="mini-pill-btn mono recent-ws-btn" data-recent-ws="${escapeAttr(r)}" title="${escapeAttr(r)}">${escapeHtml(r)}</button>`,
+                     )
+                     .join('')}
+                 </div>
+               </div>`
+            : ''
+        }
+        <div class="dir-browser-wrap">
+          <div class="dir-browser-bar">
+            <button class="mini-pill-btn" id="btn-dir-up" title="Parent Directory">↑ Up</button>
+            <button class="mini-pill-btn" id="btn-dir-drives" title="Show Drives / Home">Drives</button>
+            <span class="mono dir-browser-cur" id="dir-browser-cur">${escapeHtml(currentRoot || 'Drives')}</span>
+          </div>
+          <div class="dir-browser-list" id="dir-browser-list">
+            <div style="padding:12px;color:var(--text-muted);font-size:12px;">Loading folders...</div>
+          </div>
         </div>
       </div>
       <div class="modal-footer">
         <button class="qi-btn" id="btn-cancel">Cancel</button>
-        <button class="qi-btn primary" id="btn-open-ws">Open Workspace</button>
+        <button class="qi-btn primary" id="btn-open-ws">Open Selected Folder</button>
       </div>
     </div>
   `;
   document.body.appendChild(backdrop);
 
   const input = backdrop.querySelector<HTMLInputElement>('#ws-path-input')!;
-  const submit = () => {
-    const p = input.value.trim();
+  const listEl = backdrop.querySelector<HTMLElement>('#dir-browser-list')!;
+  const curEl = backdrop.querySelector<HTMLElement>('#dir-browser-cur')!;
+  const upBtn = backdrop.querySelector<HTMLButtonElement>('#btn-dir-up')!;
+
+  const submit = (targetPath?: string) => {
+    const p = (targetPath ?? input.value).trim();
     if (p) {
       closeExistingModal();
       onOpen(p);
     }
   };
+
+  const renderBrowser = () => {
+    curEl.textContent = browseCurrent || 'Drives';
+    upBtn.disabled = browseParent === null;
+    if (loadingBrowse) {
+      listEl.innerHTML = `<div style="padding:12px;color:var(--text-muted);font-size:12px;">Loading...</div>`;
+      return;
+    }
+    if (browseErr) {
+      listEl.innerHTML = `<div style="padding:12px;color:var(--accent-red);font-size:12px;">${escapeHtml(browseErr)}</div>`;
+      return;
+    }
+    if (browseEntries.length === 0) {
+      listEl.innerHTML = `<div style="padding:12px;color:var(--text-muted);font-size:12px;">No subfolders in this directory. Click "Open Selected Folder" to open it.</div>`;
+      return;
+    }
+    listEl.innerHTML = browseEntries
+      .map(
+        (en, i) => `
+        <div class="dir-browser-row" data-dir-idx="${i}">
+          <span class="dir-browser-icon">📁</span>
+          <span class="dir-browser-name mono">${escapeHtml(en.name)}</span>
+          ${en.is_project ? '<span class="pill-ok" style="font-size:10px;padding:1px 6px;">Project</span>' : ''}
+          <button class="mini-pill-btn dir-open-now" data-dir-open="${i}">Open</button>
+        </div>
+      `,
+      )
+      .join('');
+  };
+
+  const loadDir = async (target?: string) => {
+    loadingBrowse = true;
+    browseErr = '';
+    renderBrowser();
+    try {
+      const res = await api.browseDirs(target);
+      browseCurrent = res.current;
+      browseParent = res.parent;
+      browseEntries = res.entries;
+      if (res.current) {
+        input.value = res.current;
+      }
+    } catch (err) {
+      browseErr = String(err);
+      browseEntries = [];
+    } finally {
+      loadingBrowse = false;
+      renderBrowser();
+    }
+  };
+
+  listEl.addEventListener('click', (e) => {
+    const openBtn = (e.target as HTMLElement).closest<HTMLElement>('[data-dir-open]');
+    if (openBtn) {
+      e.stopPropagation();
+      const en = browseEntries[Number(openBtn.dataset.dirOpen)];
+      if (en) submit(en.path);
+      return;
+    }
+    const row = (e.target as HTMLElement).closest<HTMLElement>('[data-dir-idx]');
+    if (row) {
+      const en = browseEntries[Number(row.dataset.dirIdx)];
+      if (en) loadDir(en.path);
+    }
+  });
+
+  backdrop.querySelectorAll<HTMLElement>('[data-recent-ws]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = btn.dataset.recentWs;
+      if (p) submit(p);
+    });
+  });
+
+  upBtn.addEventListener('click', () => {
+    if (browseParent !== null) loadDir(browseParent);
+  });
+  backdrop.querySelector('#btn-dir-drives')?.addEventListener('click', () => loadDir(''));
+  backdrop.querySelector('#btn-ws-go')?.addEventListener('click', () => loadDir(input.value.trim()));
   backdrop.querySelector('#btn-cancel')?.addEventListener('click', closeExistingModal);
-  backdrop.querySelector('#btn-open-ws')?.addEventListener('click', submit);
+  backdrop.querySelector('#btn-open-ws')?.addEventListener('click', () => submit());
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') submit();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submit();
+    }
+    if (e.key === 'Escape') closeExistingModal();
+  });
+  backdrop.addEventListener('mousedown', (e) => {
+    if (e.target === backdrop) closeExistingModal();
+  });
+
+  input.focus();
+  input.select();
+  loadDir(currentRoot || '');
+}
+
+export function openConfirmModal(
+  title: string,
+  message: string,
+  confirmLabel: string,
+  danger: boolean,
+  onConfirm: () => void,
+) {
+  closeExistingModal();
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.id = 'qi-modal-backdrop';
+  backdrop.innerHTML = `
+    <div class="modal-card compact">
+      <div class="modal-head">
+        <span style="font-weight:600;color:var(--text-bright);">${escapeHtml(title)}</span>
+        <span class="kbd">ESC</span>
+      </div>
+      <div class="modal-body-pad">
+        <div style="font-size:12.5px;color:var(--text-primary);line-height:1.5;word-break:break-all;">${escapeHtml(message)}</div>
+      </div>
+      <div class="modal-footer">
+        <button class="qi-btn" id="btn-cancel">Cancel</button>
+        <button class="qi-btn ${danger ? 'danger' : 'primary'}" id="btn-confirm">${escapeHtml(confirmLabel)}</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(backdrop);
+  const confirmBtn = backdrop.querySelector<HTMLButtonElement>('#btn-confirm')!;
+  backdrop.querySelector('#btn-cancel')?.addEventListener('click', closeExistingModal);
+  confirmBtn.addEventListener('click', () => {
+    closeExistingModal();
+    onConfirm();
+  });
+  backdrop.addEventListener('mousedown', (e) => {
+    if (e.target === backdrop) closeExistingModal();
+  });
+  confirmBtn.focus();
+}
+
+export function openPromptModal(
+  title: string,
+  label: string,
+  initialValue: string,
+  placeholder: string,
+  confirmLabel: string,
+  onConfirm: (value: string) => void,
+) {
+  closeExistingModal();
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.id = 'qi-modal-backdrop';
+  backdrop.innerHTML = `
+    <div class="modal-card compact">
+      <div class="modal-head">
+        <span style="font-weight:600;color:var(--text-bright);">${escapeHtml(title)}</span>
+        <span class="kbd">ESC</span>
+      </div>
+      <div class="modal-body-pad">
+        <label style="font-size:12px;color:var(--text-secondary);">${escapeHtml(label)}</label>
+        <input class="qi-input mono" id="qi-prompt-input" value="${escapeAttr(initialValue)}" placeholder="${escapeAttr(placeholder)}" />
+      </div>
+      <div class="modal-footer">
+        <button class="qi-btn" id="btn-cancel">Cancel</button>
+        <button class="qi-btn primary" id="btn-ok">${escapeHtml(confirmLabel)}</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(backdrop);
+  const input = backdrop.querySelector<HTMLInputElement>('#qi-prompt-input')!;
+  const submit = () => {
+    const val = input.value.trim();
+    if (val) {
+      closeExistingModal();
+      onConfirm(val);
+    }
+  };
+  backdrop.querySelector('#btn-cancel')?.addEventListener('click', closeExistingModal);
+  backdrop.querySelector('#btn-ok')?.addEventListener('click', submit);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submit();
+    }
     if (e.key === 'Escape') closeExistingModal();
   });
   backdrop.addEventListener('mousedown', (e) => {
     if (e.target === backdrop) closeExistingModal();
   });
   input.focus();
+  input.select();
 }
 
 export function openRecentFilesModal(

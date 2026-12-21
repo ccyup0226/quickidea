@@ -19,6 +19,38 @@ pub fn discover_sqlite_databases(root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Fast depth-capped SQLite discovery used before background workspace indexing finishes.
+pub fn discover_sqlite_databases_shallow(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let walker = ignore::WalkBuilder::new(root)
+        .max_depth(Some(3))
+        .hidden(false)
+        .git_ignore(true)
+        .filter_entry(|e| {
+            if let Some(name) = e.file_name().to_str() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                    && crate::workspace::should_skip_dir(name)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .build();
+    for entry in walker.flatten() {
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            let p = entry.path();
+            if matches!(
+                p.extension().and_then(|e| e.to_str()).map(|s| s.to_lowercase()).as_deref(),
+                Some("db" | "sqlite" | "sqlite3")
+            ) {
+                out.push(to_rel_path(root, p));
+            }
+        }
+    }
+    out
+}
+
 pub fn inspect_sqlite_schema(root: &Path, db_rel_path: &str) -> Result<Vec<DbTableInfo>> {
     let full = resolve_safe_path(root, db_rel_path)?;
     if !full.exists() {

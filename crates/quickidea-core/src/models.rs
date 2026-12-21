@@ -209,6 +209,8 @@ pub struct IndexStats {
     pub beans_found: usize,
     pub todos_found: usize,
     pub index_duration_ms: u64,
+    #[serde(default)]
+    pub indexing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,9 +334,25 @@ pub struct SystemMetrics {
     pub indexed_files: usize,
     pub indexed_symbols: usize,
     pub index_duration_ms: u64,
+    #[serde(default)]
+    pub indexing: bool,
     pub active_runs: usize,
     pub active_terminals: usize,
     pub zero_plugin_mode: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirBrowseEntry {
+    pub name: String,
+    pub path: String,
+    pub is_project: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirBrowseResponse {
+    pub current: String,
+    pub parent: Option<String>,
+    pub entries: Vec<DirBrowseEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,5 +1,6 @@
 import {
   api,
+  FileNode,
   HotReloadConfig,
   HotReloadRecord,
   IndexedSymbol,
@@ -10,18 +11,20 @@ import {
   wsBase,
 } from './api/client';
 import {
+  openConfirmModal,
   openFileStructureModal,
   openGenerateModal,
   openGoToLineModal,
   openKeymapModal,
   openNewJavaFileModal,
+  openPromptModal,
   openQuickDocModal,
   openQuickFixModal,
   openRecentFilesModal,
   openRenameModal,
   openWorkspaceModal,
 } from './components/dialogs';
-import { renderProjectTree } from './components/projectTree';
+import { renderProjectTree, syncProjectTreeActiveRow } from './components/projectTree';
 import {
   closeExistingModal,
   openFindInFilesModal,
@@ -32,9 +35,20 @@ import {
   renderBottomToolWindow,
   renderLeftToolWindow,
   renderRightToolWindow,
+  renderRunLogsOnly,
+  resetTerminalSession,
 } from './components/toolWindows';
 import { QuickCodeEditor } from './editor/codeEditor';
-import { BottomPanelKind, LeftPanelKind, OpenTab, RightPanelKind, showToast, store } from './state/store';
+import {
+  BottomPanelKind,
+  LeftPanelKind,
+  OpenTab,
+  rememberRecentWorkspace,
+  RightPanelKind,
+  showToast,
+  store,
+  UiScope,
+} from './state/store';
 
 interface NavPoint {
   path: string;
@@ -52,6 +66,9 @@ export class QuickIdeaApp {
   private leftPanelEl!: HTMLElement;
   private rightPanelEl!: HTMLElement;
   private bottomPanelEl!: HTMLElement;
+  private resizerLeftEl!: HTMLElement;
+  private resizerRightEl!: HTMLElement;
+  private resizerBottomEl!: HTMLElement;
   private tabsBarEl!: HTMLElement;
   private subBarEl!: HTMLElement;
   private statusBarEl!: HTMLElement;
@@ -59,24 +76,26 @@ export class QuickIdeaApp {
   private lastShiftTime = 0;
   private blameTimer: number | undefined;
   private diagTimer: number | undefined;
+  private indexPollTimer: number | undefined;
   private recentFiles: string[] = [];
   private recentEditedFiles: string[] = [];
   private navHistory: NavPoint[] = [];
   private navIndex = -1;
   private navigatingHistory = false;
   private lastEditLocation: NavPoint | null = null;
+  private pendingFocusTerminal = false;
 
   constructor(root: HTMLElement) {
     this.root = root;
     this.buildShell();
     this.bindGlobalShortcuts();
     this.bindResizers();
-    store.subscribe(() => this.renderChrome());
+    store.subscribe((scopes) => this.renderChrome(scopes));
   }
 
   async init() {
-    await this.loadWorkspaceData();
-    // Auto-open key Java entry files so the IDE opens with rich context immediately!
+    await this.loadWorkspaceData(true);
+    // Auto-open key Java entry files when inside the bundled spring-demo
     const preferred = [
       'src/main/java/com/quickidea/demo/QuickShopApplication.java',
       'src/main/java/com/quickidea/demo/controller/ProductController.java',
@@ -131,10 +150,25 @@ export class QuickIdeaApp {
     this.leftPanelEl = this.root.querySelector('#left-panel')!;
     this.rightPanelEl = this.root.querySelector('#right-panel')!;
     this.bottomPanelEl = this.root.querySelector('#bottom-panel')!;
+    this.resizerLeftEl = this.root.querySelector('#resizer-left')!;
+    this.resizerRightEl = this.root.querySelector('#resizer-right')!;
+    this.resizerBottomEl = this.root.querySelector('#resizer-bottom')!;
     this.tabsBarEl = this.root.querySelector('#tabs-bar')!;
     this.subBarEl = this.root.querySelector('#editor-subbar')!;
     this.editorMountEl = this.root.querySelector('#editor-mount')!;
     this.statusBarEl = this.root.querySelector('#status-bar')!;
+
+    // Smooth horizontal mouse-wheel scrolling on editor tabs bar
+    this.tabsBarEl.addEventListener(
+      'wheel',
+      (e) => {
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          e.preventDefault();
+          this.tabsBarEl.scrollLeft += e.deltaY;
+        }
+      },
+      { passive: false },
+    );
   }
 
   private ensureEditor() {
@@ -157,50 +191,147 @@ export class QuickIdeaApp {
     });
   }
 
-  private async loadWorkspaceData() {
+  private autoExpandSmartDirs(tree: FileNode) {
+    const expanded = new Set<string>(['']);
+    const walkExpand = (node: FileNode, depth: number) => {
+      if (!node.is_dir || depth > 4) return;
+      if (
+        node.path === 'src' ||
+        node.path === 'src/main' ||
+        node.path === 'src/main/java' ||
+        node.path === 'src/test' ||
+        node.path === 'src/test/java'
+      ) {
+        expanded.add(node.path);
+      }
+      // Expand first compacted Java package directly under src/main/java
+      if ((node.path === 'src/main/java' || node.path === 'src/test/java') && node.children.length === 1 && node.children[0].is_dir) {
+        expanded.add(node.children[0].path);
+      }
+      for (const ch of node.children) {
+        if (ch.is_dir) walkExpand(ch, depth + 1);
+      }
+    };
+    walkExpand(tree, 0);
+    store.state.expandedDirs = expanded;
+  }
+
+  /**
+   * Two-phase progressive workspace load:
+   * Phase 1 (< 60ms): File tree + project manifest render immediately so UI never freezes.
+   * Phase 2 (background): Git, Endpoints, Beans, TODOs, Diagnostics, DBs, and background indexing completion.
+   */
+  private async loadWorkspaceData(resetExpanded = false) {
     try {
-      const [project, tree, endpoints, beans, todos, diags, git, dbs, metrics, rebel] = await Promise.all([
+      // Phase 1: Instant critical path (Project Profile + File Tree)
+      const [project, tree] = await Promise.all([
         api.getProject(),
         api.getFileTree(store.state.compactPackages),
-        api.getEndpoints(),
-        api.getBeans(),
-        api.getTodos(),
-        api.allDiagnostics(),
-        api.gitStatus(),
-        api.dbList(),
-        api.getMetrics(),
-        api.rebelStatus(),
       ]);
 
       store.state.project = project;
       store.state.tree = tree;
-      store.state.endpoints = endpoints;
-      store.state.beans = beans;
-      store.state.todos = todos;
-      store.state.allDiagnostics = diags;
-      store.state.git = git;
-      store.state.databases = dbs;
-      store.state.metrics = metrics;
-      store.state.rebel = rebel;
+      store.state.workspaceSwitching = false;
+      rememberRecentWorkspace(project.root);
 
+      if (resetExpanded) {
+        this.autoExpandSmartDirs(tree);
+      }
       if (!store.state.selectedRunId && project.run_configs.length > 0) {
         store.state.selectedRunId = project.run_configs[0].id;
       }
       if (project.detected_port) {
         store.state.httpUrl = `http://127.0.0.1:${project.detected_port}/api/products`;
       }
-      if (dbs.length > 0 && !store.state.selectedDb) {
-        store.state.selectedDb = dbs[0];
-        try {
-          store.state.dbTables = await api.dbSchema(dbs[0]);
-        } catch {
-          store.state.dbTables = [];
-        }
+
+      store.emit('title', 'left', 'rails', 'status');
+
+      // Phase 2: Non-blocking secondary metadata (never blocks browsing/opening files!)
+      this.loadSecondaryWorkspaceData(project.root);
+
+      if (project.index_stats.indexing) {
+        this.watchBackgroundIndexing(project.root);
       }
-      store.emit();
     } catch (err) {
+      store.state.workspaceSwitching = false;
+      store.emit('left', 'title');
       showToast(`Failed to connect to QuickIDEA backend: ${err}`, 'error');
     }
+  }
+
+  private async loadSecondaryWorkspaceData(expectedRoot: string) {
+    const results = await Promise.allSettled([
+      api.getEndpoints(),
+      api.getBeans(),
+      api.getTodos(),
+      api.allDiagnostics(),
+      api.gitStatus(),
+      api.dbList(),
+      api.getMetrics(),
+      api.rebelStatus(),
+    ]);
+
+    // Discard stale results if user already switched to another workspace
+    if (store.state.project?.root !== expectedRoot) return;
+
+    if (results[0].status === 'fulfilled') store.state.endpoints = results[0].value;
+    if (results[1].status === 'fulfilled') store.state.beans = results[1].value;
+    if (results[2].status === 'fulfilled') store.state.todos = results[2].value;
+    if (results[3].status === 'fulfilled') store.state.allDiagnostics = results[3].value;
+    if (results[4].status === 'fulfilled') store.state.git = results[4].value;
+    if (results[5].status === 'fulfilled') {
+      store.state.databases = results[5].value;
+      if (store.state.databases.length > 0 && !store.state.selectedDb) {
+        store.state.selectedDb = store.state.databases[0];
+        api
+          .dbSchema(store.state.selectedDb)
+          .then((tables) => {
+            if (store.state.project?.root === expectedRoot) {
+              store.state.dbTables = tables;
+              if (store.state.rightPanel === 'database') store.emit('right');
+            }
+          })
+          .catch(() => {
+            store.state.dbTables = [];
+          });
+      }
+    }
+    if (results[6].status === 'fulfilled') store.state.metrics = results[6].value;
+    if (results[7].status === 'fulfilled') store.state.rebel = results[7].value;
+
+    // Emit targeted scopes (left preserves scrollTop; never touches active editor!)
+    store.emit('title', 'rails', 'left', 'right', 'bottom', 'status');
+  }
+
+  private watchBackgroundIndexing(expectedRoot: string) {
+    clearInterval(this.indexPollTimer);
+    this.indexPollTimer = window.setInterval(async () => {
+      if (store.state.project?.root !== expectedRoot) {
+        clearInterval(this.indexPollTimer);
+        return;
+      }
+      try {
+        const metrics = await api.getMetrics();
+        if (store.state.project?.root !== expectedRoot) {
+          clearInterval(this.indexPollTimer);
+          return;
+        }
+        store.state.metrics = metrics;
+        this.renderStatusBar();
+        if (!metrics.indexing) {
+          clearInterval(this.indexPollTimer);
+          const project = await api.getProject();
+          if (store.state.project?.root !== expectedRoot) return;
+          store.state.project = project;
+          if (!store.state.selectedRunId && project.run_configs.length > 0) {
+            store.state.selectedRunId = project.run_configs[0].id;
+          }
+          await this.loadSecondaryWorkspaceData(expectedRoot);
+        }
+      } catch {
+        clearInterval(this.indexPollTimer);
+      }
+    }, 400);
   }
 
   private async pollMetrics() {
@@ -211,7 +342,7 @@ export class QuickIdeaApp {
       store.state.rebel = rebel;
       this.renderStatusBar();
       if (prevAttached !== rebel.agent_attached) {
-        store.emit();
+        store.emit('title', 'rails', 'bottom');
       } else if (store.state.rightPanel === 'engine') {
         renderRightToolWindow(this.rightPanelEl, this.toolHandlers());
       }
@@ -265,7 +396,10 @@ export class QuickIdeaApp {
     const targetCol = jumpLine ? jumpCol : tab.cursorCol;
     this.editor!.revealLine(targetLine, targetCol);
     this.recordNavPoint(path, targetLine, targetCol);
-    store.emit();
+    // Scoped update: updates tabs, breadcrumbs, status bar, and active row highlight WITHOUT touching Project Tree scroll or other panels!
+    const scopes: UiScope[] = ['tabs', 'subbar', 'status'];
+    if (store.state.leftPanel === 'structure') scopes.push('left');
+    store.emit(...scopes);
   }
 
   private touchRecentFile(list: string[], path: string) {
@@ -388,20 +522,41 @@ export class QuickIdeaApp {
         store.state.activeTabPath = null;
         this.editor = null;
         this.renderWelcome();
-        store.emit();
+        store.emit('tabs', 'subbar', 'status');
       }
     } else {
-      store.emit();
+      store.emit('tabs');
     }
+  }
+
+  private closeOtherTabs(keepPath: string) {
+    store.state.tabs = store.state.tabs.filter((t) => t.path === keepPath);
+    if (store.state.activeTabPath !== keepPath) {
+      this.activateTab(keepPath);
+    } else {
+      store.emit('tabs');
+    }
+  }
+
+  private closeAllTabs() {
+    store.state.tabs = [];
+    store.state.activeTabPath = null;
+    this.editor = null;
+    this.renderWelcome();
+    store.emit('tabs', 'subbar', 'status');
   }
 
   private handleEditorChange(content: string) {
     const tab = store.activeTab();
     if (!tab) return;
+    const wasDirty = tab.content !== tab.savedContent;
     tab.content = content;
+    const isDirty = tab.content !== tab.savedContent;
     this.lastEditLocation = { path: tab.path, line: tab.cursorLine, col: tab.cursorCol };
     this.touchRecentFile(this.recentEditedFiles, tab.path);
-    this.renderTabsBar();
+    if (wasDirty !== isDirty) {
+      this.renderTabsBar();
+    }
 
     // Debounced live zero-plugin diagnostics as you type!
     clearTimeout(this.diagTimer);
@@ -430,8 +585,9 @@ export class QuickIdeaApp {
     }
     this.renderStatusBar();
 
-    // Debounced inline Git Blame on current line (replaces GitToolBox plugin!)
+    // Debounced inline Git Blame on current line (skip when not in a Git repo!)
     clearTimeout(this.blameTimer);
+    if (!store.state.git?.is_repo) return;
     this.blameTimer = window.setTimeout(async () => {
       try {
         const blame = await api.gitBlame(tab.path, line);
@@ -459,8 +615,10 @@ export class QuickIdeaApp {
       }
       this.editor?.setMarkers(tab.symbols, tab.lineDiffs);
       this.editor?.setDiagnostics(tab.diagnostics, (fix) => this.applyQuickFix(tab.path, fix));
+      this.renderTabsBar();
+      this.renderSubBar();
 
-      // Refresh global project metadata, Spring endpoints, diagnostics, Git status
+      // Refresh metadata asynchronously without blocking save toast
       const [project, endpoints, beans, todos, allDiags, git] = await Promise.all([
         api.getProject(),
         api.getEndpoints(),
@@ -475,7 +633,7 @@ export class QuickIdeaApp {
       store.state.todos = todos;
       store.state.allDiagnostics = allDiags;
       store.state.git = git;
-      store.emit();
+      store.emit('title', 'rails', 'left', 'bottom', 'status');
 
       if (res.hot_reload) {
         this.handleHotReloadFeedback(res.hot_reload, res.rebel_status?.active_run_id || null);
@@ -710,7 +868,7 @@ export class QuickIdeaApp {
     store.state.bottomPanel = 'run';
     store.state.runLogs = [];
     store.state.runRunning = true;
-    store.emit();
+    store.emit('title', 'rails', 'bottom');
 
     try {
       const { run_id } = await api.startRun(config);
@@ -718,7 +876,7 @@ export class QuickIdeaApp {
     } catch (err) {
       store.state.runRunning = false;
       showToast(`Run failed: ${err}`, 'error');
-      store.emit();
+      store.emit('title', 'bottom');
     }
   }
 
@@ -738,7 +896,7 @@ export class QuickIdeaApp {
         if (runEv.text.includes('[QuickRebel] HotSwap Agent attached')) {
           api.rebelStatus().then((st) => {
             store.state.rebel = st;
-            store.emit();
+            store.emit('title', 'rails', 'status');
           });
         }
         if (runEv.stream === 'done') {
@@ -746,10 +904,13 @@ export class QuickIdeaApp {
           Promise.all([api.allDiagnostics(), api.rebelStatus()]).then(([diags, st]) => {
             store.state.allDiagnostics = diags;
             store.state.rebel = st;
-            store.emit();
+            store.emit('title', 'rails', 'bottom', 'status');
           });
+          store.emit('run-logs', 'title');
+          return;
         }
-        store.emit();
+        // Incremental Run log append ONLY — NEVER touches Project Tree, Title Bar dropdown, or Editor!
+        store.emit('run-logs');
       } catch {
         // ignore
       }
@@ -759,7 +920,7 @@ export class QuickIdeaApp {
         store.state.runRunning = false;
         api.rebelStatus().then((st) => {
           store.state.rebel = st;
-          store.emit();
+          store.emit('title', 'rails', 'bottom', 'status');
         });
       }
     };
@@ -771,7 +932,7 @@ export class QuickIdeaApp {
       await api.stopRun(store.state.activeRunSessionId);
       store.state.runRunning = false;
       store.state.rebel = await api.rebelStatus();
-      store.emit();
+      store.emit('title', 'rails', 'bottom', 'status');
     } catch (err) {
       showToast(String(err), 'error');
     }
@@ -856,7 +1017,7 @@ export class QuickIdeaApp {
         this.toggleTheme();
         break;
       case 'file.new_java':
-        this.openNewJavaDialog('src/main/java/com/quickidea/demo');
+        this.openNewJavaDialog('');
         break;
       case 'workspace.open':
         this.openWorkspaceDialog();
@@ -868,7 +1029,9 @@ export class QuickIdeaApp {
     openNewJavaFileModal(defaultDir, async (relPath, template) => {
       try {
         await api.createFile(relPath, false, template);
-        await this.loadWorkspaceData();
+        const parent = relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '';
+        if (parent) store.state.expandedDirs.add(parent);
+        await this.loadWorkspaceData(false);
         await this.openFile(relPath, 1);
         showToast(`Created ${relPath}`, 'success');
       } catch (err) {
@@ -877,19 +1040,107 @@ export class QuickIdeaApp {
     });
   }
 
+  private openNewPlainFileDialog(defaultDir: string) {
+    const prefix = defaultDir ? `${defaultDir.replace(/\/+$/, '')}/` : '';
+    openPromptModal('New File', 'File path (relative to project root)', prefix, `${prefix}README.md`, 'Create', async (rel) => {
+      try {
+        await api.createFile(rel, false);
+        if (defaultDir) store.state.expandedDirs.add(defaultDir);
+        await this.loadWorkspaceData(false);
+        await this.openFile(rel, 1);
+        showToast(`Created ${rel}`, 'success');
+      } catch (err) {
+        showToast(String(err), 'error');
+      }
+    });
+  }
+
+  private openNewFolderDialog(defaultDir: string) {
+    const prefix = defaultDir ? `${defaultDir.replace(/\/+$/, '')}/` : '';
+    openPromptModal('New Folder', 'Folder path (relative to project root)', prefix, `${prefix}utils`, 'Create Folder', async (rel) => {
+      try {
+        await api.createFile(rel, true);
+        if (defaultDir) store.state.expandedDirs.add(defaultDir);
+        store.state.expandedDirs.add(rel);
+        await this.loadWorkspaceData(false);
+        showToast(`Created folder ${rel}`, 'success');
+      } catch (err) {
+        showToast(String(err), 'error');
+      }
+    });
+  }
+
+  private openRenameEntryDialog(oldPath: string) {
+    openPromptModal('Rename', 'New path (relative to project root)', oldPath, oldPath, 'Rename', async (nextPath) => {
+      if (nextPath === oldPath) return;
+      try {
+        await api.renameFile(oldPath, nextPath);
+        const tab = store.state.tabs.find((t) => t.path === oldPath);
+        if (tab) {
+          tab.path = nextPath;
+          tab.name = nextPath.split('/').pop() || nextPath;
+          if (store.state.activeTabPath === oldPath) {
+            store.state.activeTabPath = nextPath;
+          }
+        }
+        await this.loadWorkspaceData(false);
+        store.emit('tabs', 'subbar');
+        showToast(`Renamed to ${nextPath}`, 'success');
+      } catch (err) {
+        showToast(String(err), 'error');
+      }
+    });
+  }
+
   private openWorkspaceDialog() {
     openWorkspaceModal(store.state.project?.root || '', async (newPath) => {
+      const t0 = performance.now();
       try {
-        await api.openWorkspace(newPath);
+        // Stop old running process & reset old terminal cleanly
+        if (store.state.activeRunSessionId && store.state.runRunning) {
+          api.stopRun(store.state.activeRunSessionId).catch(() => {});
+        }
+        this.runSocket?.close();
+        clearInterval(this.indexPollTimer);
+        resetTerminalSession();
+
+        store.state.workspaceSwitching = true;
         store.state.tabs = [];
         store.state.activeTabPath = null;
         store.state.selectedRunId = null;
+        store.state.activeRunSessionId = null;
+        store.state.runRunning = false;
+        store.state.runLogs = [];
         store.state.selectedDb = null;
+        store.state.dbTables = [];
+        store.state.dbResult = null;
+        store.state.git = null;
+        store.state.gitDiffText = '';
+        store.state.endpoints = [];
+        store.state.beans = [];
+        store.state.todos = [];
+        store.state.allDiagnostics = [];
+        store.state.usagesList = [];
+        store.state.tree = null;
+        store.state.treeFilter = '';
+        store.state.treeSelectedPath = null;
+        store.state.expandedDirs = new Set(['']);
+        this.recentFiles = [];
+        this.recentEditedFiles = [];
+        this.navHistory = [];
+        this.navIndex = -1;
+        this.lastEditLocation = null;
         this.editor = null;
-        await this.loadWorkspaceData();
         this.renderWelcome();
-        showToast(`Opened workspace: ${newPath}`, 'success');
+        store.emit('left', 'tabs', 'subbar', 'bottom', 'status');
+
+        await api.openWorkspace(newPath);
+        await this.loadWorkspaceData(true);
+        const ms = Math.round(performance.now() - t0);
+        showToast(`Opened workspace in ${ms} ms (indexing symbols in background)`, 'success');
       } catch (err) {
+        store.state.workspaceSwitching = false;
+        store.emit('left', 'title');
         showToast(String(err), 'error');
       }
     });
@@ -897,23 +1148,27 @@ export class QuickIdeaApp {
 
   private toggleLeft(kind: Exclude<LeftPanelKind, null>) {
     store.state.leftPanel = store.state.leftPanel === kind ? null : kind;
-    store.emit();
+    store.emit('left', 'rails');
   }
 
   private toggleRight(kind: Exclude<RightPanelKind, null>) {
     store.state.rightPanel = store.state.rightPanel === kind ? null : kind;
-    store.emit();
+    store.emit('right', 'rails');
   }
 
   private toggleBottom(kind: Exclude<BottomPanelKind, null>) {
-    store.state.bottomPanel = store.state.bottomPanel === kind ? null : kind;
-    store.emit();
+    const next = store.state.bottomPanel === kind ? null : kind;
+    store.state.bottomPanel = next;
+    if (next === 'terminal') {
+      this.pendingFocusTerminal = true;
+    }
+    store.emit('bottom', 'rails');
   }
 
   private toggleTheme() {
     store.state.theme = store.state.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', store.state.theme);
-    store.emit();
+    store.emit('title');
   }
 
   private searchHandlers() {
@@ -937,7 +1192,7 @@ export class QuickIdeaApp {
       onStopRun: () => this.stopCurrentRun(),
       onClearRunLogs: () => {
         store.state.runLogs = [];
-        store.emit();
+        store.emit('run-logs');
       },
       onTryEndpoint: (ep: SpringEndpoint) => {
         const port = store.state.project?.detected_port || 8085;
@@ -945,22 +1200,22 @@ export class QuickIdeaApp {
         store.state.httpUrl = `http://127.0.0.1:${port}${ep.url_path.replace('{id}', '101')}`;
         store.state.httpBody = ep.sample_body || '';
         store.state.rightPanel = 'http';
-        store.emit();
+        store.emit('right', 'rails');
       },
       onApplyQuickFix: (path: string, fix: QuickFix) => this.applyQuickFix(path, fix),
       onRefreshGit: async () => {
         store.state.git = await api.gitStatus();
         store.state.tree = await api.getFileTree(store.state.compactPackages);
-        store.emit();
+        store.emit('title', 'left', 'bottom', 'rails');
       },
       onReindex: async () => {
         const stats = await api.reindex();
-        await this.loadWorkspaceData();
+        await this.loadWorkspaceData(false);
         showToast(`Re-indexed ${stats.files_indexed} files (${stats.symbols_indexed} symbols) in ${stats.index_duration_ms} ms`, 'success');
       },
       onSendHttp: async () => {
         store.state.httpLoading = true;
-        store.emit();
+        store.emit('right');
         const headers: Record<string, string> = {};
         for (const line of store.state.httpHeaders.split('\n')) {
           const idx = line.indexOf(':');
@@ -981,7 +1236,7 @@ export class QuickIdeaApp {
           showToast(`HTTP Request failed: ${err}`, 'error');
         } finally {
           store.state.httpLoading = false;
-          store.emit();
+          store.emit('right');
         }
       },
       onSelectDb: async (db: string) => {
@@ -992,7 +1247,7 @@ export class QuickIdeaApp {
         } catch (err) {
           store.state.dbError = String(err);
         }
-        store.emit();
+        store.emit('right');
       },
       onRunSql: async (sql: string) => {
         const db = store.state.selectedDb;
@@ -1004,13 +1259,13 @@ export class QuickIdeaApp {
         } catch (err) {
           store.state.dbError = String(err);
         }
-        store.emit();
+        store.emit('right');
       },
       onHotReload: () => this.handleManualHotReload(),
       onUpdateRebelConfig: async (cfg: HotReloadConfig) => {
         try {
           store.state.rebel = await api.rebelConfig(cfg);
-          store.emit();
+          store.emit('title', 'bottom', 'status');
           showToast(`QuickRebel config updated`, 'success');
         } catch (err) {
           showToast(String(err), 'error');
@@ -1019,7 +1274,7 @@ export class QuickIdeaApp {
       onClearRebelHistory: async () => {
         try {
           store.state.rebel = await api.rebelClear();
-          store.emit();
+          store.emit('bottom', 'rails');
         } catch (err) {
           showToast(String(err), 'error');
         }
@@ -1027,84 +1282,127 @@ export class QuickIdeaApp {
     };
   }
 
-  private renderChrome() {
-    renderTitleBar(this.titleBarEl, {
-      onOpenWorkspace: () => this.openWorkspaceDialog(),
-      onSelectRunConfig: (id) => {
-        store.state.selectedRunId = id;
-        store.emit();
-      },
-      onRunActive: () => {
-        const cfg = store.selectedRunConfig();
-        if (cfg) this.startRunConfig(cfg);
-      },
-      onStopRun: () => this.stopCurrentRun(),
-      onHotReload: () => this.handleManualHotReload(),
-      onOpenRebel: () => this.toggleBottom('rebel'),
-      onBuildProject: () => this.executeAction('build.project'),
-      onOpenSearch: () => openSearchEverywhereModal('all', this.searchHandlers()),
-      onToggleGit: () => this.toggleBottom('git'),
-      onToggleEngine: () => this.toggleRight('engine'),
-      onToggleTheme: () => this.toggleTheme(),
-      onOpenKeymap: () => openKeymapModal(),
-    });
+  private renderChrome(scopes: ReadonlySet<UiScope> = new Set(['all'])) {
+    const all = scopes.has('all');
 
-    this.renderRails();
+    if (all || scopes.has('title')) {
+      renderTitleBar(this.titleBarEl, {
+        onOpenWorkspace: () => this.openWorkspaceDialog(),
+        onSelectRunConfig: (id) => {
+          store.state.selectedRunId = id;
+          store.emit('title');
+        },
+        onRunActive: () => {
+          const cfg = store.selectedRunConfig();
+          if (cfg) this.startRunConfig(cfg);
+        },
+        onStopRun: () => this.stopCurrentRun(),
+        onHotReload: () => this.handleManualHotReload(),
+        onOpenRebel: () => this.toggleBottom('rebel'),
+        onBuildProject: () => this.executeAction('build.project'),
+        onOpenSearch: () => openSearchEverywhereModal('all', this.searchHandlers()),
+        onToggleGit: () => this.toggleBottom('git'),
+        onToggleEngine: () => this.toggleRight('engine'),
+        onToggleTheme: () => this.toggleTheme(),
+        onOpenKeymap: () => openKeymapModal(),
+      });
+    }
 
-    // Left panel
-    if (store.state.leftPanel === null) {
-      this.leftPanelEl.classList.add('hidden');
-    } else {
-      this.leftPanelEl.classList.remove('hidden');
-      if (store.state.leftPanel === 'project') {
-        renderProjectTree(this.leftPanelEl, {
-          onOpenFile: (path) => this.openFile(path),
-          onNewJavaFile: (dir) => this.openNewJavaDialog(dir),
-          onNewFile: (dir) => this.openNewJavaDialog(dir),
-          onDeleteEntry: async (path) => {
-            try {
-              await api.deleteFile(path);
-              this.closeTab(path);
-              await this.loadWorkspaceData();
-              showToast(`Deleted ${path}`);
-            } catch (err) {
-              showToast(String(err), 'error');
-            }
-          },
-          onToggleCompact: async () => {
-            store.state.compactPackages = !store.state.compactPackages;
-            store.state.tree = await api.getFileTree(store.state.compactPackages);
-            store.emit();
-          },
-          onRefresh: () => this.toolHandlers().onReindex(),
-        });
+    if (all || scopes.has('rails')) {
+      this.renderRails();
+    }
+
+    // Left panel + resizer
+    if (all || scopes.has('left')) {
+      if (store.state.leftPanel === null) {
+        this.leftPanelEl.classList.add('hidden');
+        this.resizerLeftEl.classList.add('hidden');
       } else {
-        renderLeftToolWindow(this.leftPanelEl, this.toolHandlers());
+        this.leftPanelEl.classList.remove('hidden');
+        this.resizerLeftEl.classList.remove('hidden');
+        if (store.state.leftPanel === 'project') {
+          renderProjectTree(this.leftPanelEl, {
+            onOpenFile: (path) => this.openFile(path),
+            onNewJavaFile: (dir) => this.openNewJavaDialog(dir),
+            onNewPlainFile: (dir) => this.openNewPlainFileDialog(dir),
+            onNewFolder: (dir) => this.openNewFolderDialog(dir),
+            onRenameEntry: (path) => this.openRenameEntryDialog(path),
+            onDeleteEntry: (path) => {
+              openConfirmModal(
+                'Confirm Delete',
+                `Permanently delete '${path}' from disk?`,
+                'Delete',
+                true,
+                async () => {
+                  try {
+                    await api.deleteFile(path);
+                    this.closeTab(path);
+                    await this.loadWorkspaceData(false);
+                    showToast(`Deleted ${path}`);
+                  } catch (err) {
+                    showToast(String(err), 'error');
+                  }
+                },
+              );
+            },
+            onToggleCompact: async () => {
+              store.state.compactPackages = !store.state.compactPackages;
+              store.state.tree = await api.getFileTree(store.state.compactPackages);
+              store.emit('left');
+            },
+            onRefresh: () => this.toolHandlers().onReindex(),
+          });
+        } else {
+          renderLeftToolWindow(this.leftPanelEl, this.toolHandlers());
+        }
       }
     }
 
-    // Right panel
-    if (store.state.rightPanel === null) {
-      this.rightPanelEl.classList.add('hidden');
-    } else {
-      this.rightPanelEl.classList.remove('hidden');
-      renderRightToolWindow(this.rightPanelEl, this.toolHandlers());
+    // Right panel + resizer
+    if (all || scopes.has('right')) {
+      if (store.state.rightPanel === null) {
+        this.rightPanelEl.classList.add('hidden');
+        this.resizerRightEl.classList.add('hidden');
+      } else {
+        this.rightPanelEl.classList.remove('hidden');
+        this.resizerRightEl.classList.remove('hidden');
+        renderRightToolWindow(this.rightPanelEl, this.toolHandlers());
+      }
     }
 
-    // Bottom panel
-    if (store.state.bottomPanel === null) {
-      this.bottomPanelEl.classList.add('hidden');
-    } else {
-      this.bottomPanelEl.classList.remove('hidden');
-      renderBottomToolWindow(this.bottomPanelEl, this.toolHandlers());
+    // Bottom panel + resizer
+    if (all || scopes.has('bottom')) {
+      if (store.state.bottomPanel === null) {
+        this.bottomPanelEl.classList.add('hidden');
+        this.resizerBottomEl.classList.add('hidden');
+      } else {
+        this.bottomPanelEl.classList.remove('hidden');
+        this.resizerBottomEl.classList.remove('hidden');
+        const focusTerm = this.pendingFocusTerminal;
+        this.pendingFocusTerminal = false;
+        renderBottomToolWindow(this.bottomPanelEl, this.toolHandlers(), focusTerm);
+      }
+    } else if (scopes.has('run-logs')) {
+      if (store.state.bottomPanel === 'run') {
+        renderRunLogsOnly(this.bottomPanelEl, this.toolHandlers());
+      }
     }
 
-    this.renderTabsBar();
-    this.renderSubBar();
-    if (!store.state.activeTabPath) {
-      this.renderWelcome();
+    if (all || scopes.has('tabs')) {
+      this.renderTabsBar();
+      if (store.state.leftPanel === 'project') {
+        syncProjectTreeActiveRow(this.leftPanelEl, store.state.activeTabPath);
+      }
     }
-    this.renderStatusBar();
+    if (all || scopes.has('subbar')) {
+      this.renderSubBar();
+      if (!store.state.activeTabPath && !this.editor) {
+        this.renderWelcome();
+      }
+    }
+    if (all || scopes.has('status')) {
+      this.renderStatusBar();
+    }
   }
 
   private renderRails() {
@@ -1187,23 +1485,38 @@ export class QuickIdeaApp {
 
   private renderTabsBar() {
     const { tabs, activeTabPath } = store.state;
+    const prevScrollLeft = this.tabsBarEl.scrollLeft;
+
     this.tabsBarEl.innerHTML = tabs
       .map((tab) => {
         const dirty = tab.content !== tab.savedContent;
         const active = tab.path === activeTabPath;
         return `
-          <div class="editor-tab ${active ? 'active' : ''}" data-tab-path="${escapeAttr(tab.path)}">
+          <div class="editor-tab ${active ? 'active' : ''}" data-tab-path="${escapeAttr(tab.path)}" title="${escapeAttr(tab.path)}">
             <span class="file-badge ${tab.language === 'java' ? 'fb-java' : tab.language === 'xml' ? 'fb-xml' : 'fb-default'}">${tab.language === 'java' ? 'C' : 'F'}</span>
             <span>${escapeHtml(tab.name)}</span>
             ${dirty ? '<span class="tab-dirty" title="Unsaved changes"></span>' : ''}
-            <button class="tab-close" data-tab-close="${escapeAttr(tab.path)}" title="Close Tab">×</button>
+            <button class="tab-close" data-tab-close="${escapeAttr(tab.path)}" title="Close Tab (Middle Click)">×</button>
           </div>
         `;
       })
       .join('');
 
+    this.tabsBarEl.scrollLeft = prevScrollLeft;
+
     this.tabsBarEl.querySelectorAll<HTMLElement>('[data-tab-path]').forEach((el) => {
-      el.addEventListener('click', () => this.activateTab(el.dataset.tabPath!));
+      const p = el.dataset.tabPath!;
+      el.addEventListener('click', () => this.activateTab(p));
+      el.addEventListener('auxclick', (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          this.closeTab(p);
+        }
+      });
+      el.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        this.openTabContextMenu(e.clientX, e.clientY, p);
+      });
     });
     this.tabsBarEl.querySelectorAll<HTMLElement>('[data-tab-close]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -1211,6 +1524,49 @@ export class QuickIdeaApp {
         this.closeTab(btn.dataset.tabClose!);
       });
     });
+
+    const activeEl = this.tabsBarEl.querySelector<HTMLElement>('.editor-tab.active');
+    activeEl?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }
+
+  private openTabContextMenu(x: number, y: number, tabPath: string) {
+    document.getElementById('qi-context-menu')?.remove();
+    const menu = document.createElement('div');
+    menu.id = 'qi-context-menu';
+    menu.className = 'context-menu';
+    const items = [
+      { label: 'Close Tab', run: () => this.closeTab(tabPath) },
+      { label: 'Close Other Tabs', run: () => this.closeOtherTabs(tabPath) },
+      { label: 'Close All Tabs', run: () => this.closeAllTabs() },
+      {
+        label: 'Copy Relative Path',
+        run: () => {
+          navigator.clipboard?.writeText(tabPath).catch(() => {});
+          showToast(`Copied: ${tabPath}`);
+        },
+      },
+    ];
+    menu.innerHTML = items
+      .map((it, i) => `<button class="context-menu-item" data-tcm="${i}">${escapeHtml(it.label)}</button>`)
+      .join('');
+    document.body.appendChild(menu);
+    const rect = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - rect.width - 8))}px`;
+    menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - rect.height - 8))}px`;
+    menu.querySelectorAll<HTMLElement>('[data-tcm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.tcm);
+        menu.remove();
+        items[idx]?.run();
+      });
+    });
+    const dismiss = (ev: MouseEvent) => {
+      if (!menu.contains(ev.target as Node)) {
+        menu.remove();
+        window.removeEventListener('mousedown', dismiss);
+      }
+    };
+    setTimeout(() => window.addEventListener('mousedown', dismiss), 0);
   }
 
   private renderSubBar() {
@@ -1283,6 +1639,7 @@ export class QuickIdeaApp {
     const warns = allDiagnostics.length - errs;
     const rss = metrics?.rss_mb ?? 0;
     const memBarPct = Math.min(100, Math.max(6, (rss / 256) * 100));
+    const isIndexing = Boolean(metrics?.indexing || project?.index_stats?.indexing);
 
     this.statusBarEl.innerHTML = `
       <div class="status-left">
@@ -1291,7 +1648,11 @@ export class QuickIdeaApp {
           <span style="color:${warns ? 'var(--accent-amber)' : 'var(--text-muted)'};">▲ ${warns}</span>
         </span>
         <span class="status-chip" id="sb-index" title="Click to Re-index Workspace">
-          Indexed ${metrics?.indexed_files ?? 0} files · ${metrics?.indexed_symbols ?? 0} symbols (${metrics?.index_duration_ms ?? 0}ms)
+          ${
+            isIndexing
+              ? `<span class="indexing-dot"></span>Indexing workspace in background...`
+              : `Indexed ${metrics?.indexed_files ?? 0} files · ${metrics?.indexed_symbols ?? 0} symbols (${metrics?.index_duration_ms ?? 0}ms)`
+          }
         </span>
         <span style="color:var(--text-muted);">${escapeHtml(project?.project_types.join(' · ') || '')}</span>
       </div>
@@ -1335,6 +1696,7 @@ export class QuickIdeaApp {
       }
 
       if (e.key === 'Escape') {
+        document.getElementById('qi-context-menu')?.remove();
         closeExistingModal();
         return;
       }

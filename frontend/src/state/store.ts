@@ -35,6 +35,17 @@ export interface OpenTab {
 export type LeftPanelKind = 'project' | 'structure' | 'spring' | 'maven' | null;
 export type RightPanelKind = 'http' | 'database' | 'engine' | null;
 export type BottomPanelKind = 'run' | 'rebel' | 'terminal' | 'problems' | 'git' | 'usages' | 'todos' | null;
+export type UiScope =
+  | 'all'
+  | 'title'
+  | 'rails'
+  | 'left'
+  | 'right'
+  | 'bottom'
+  | 'run-logs'
+  | 'tabs'
+  | 'subbar'
+  | 'status';
 
 export interface IdeState {
   theme: 'dark' | 'light';
@@ -42,6 +53,9 @@ export interface IdeState {
   tree: FileNode | null;
   compactPackages: boolean;
   expandedDirs: Set<string>;
+  treeFilter: string;
+  treeSelectedPath: string | null;
+  workspaceSwitching: boolean;
 
   tabs: OpenTab[];
   activeTabPath: string | null;
@@ -66,6 +80,7 @@ export interface IdeState {
   git: GitStatusResponse | null;
   gitDiffText: string;
   gitSelectedFile: string | null;
+  gitCommitMsg: string;
   activeBlame: GitBlameInfo | null;
 
   httpMethod: string;
@@ -85,7 +100,7 @@ export interface IdeState {
   metrics: SystemMetrics | null;
 }
 
-type Listener = () => void;
+type Listener = (scopes: ReadonlySet<UiScope>) => void;
 
 class Store {
   state: IdeState = {
@@ -93,7 +108,10 @@ class Store {
     project: null,
     tree: null,
     compactPackages: true,
-    expandedDirs: new Set(['', 'src', 'src/main', 'src/main/java', 'src/main/java/com/quickidea/demo', 'src/test', 'src/test/java', 'src/test/java/com/quickidea/demo']),
+    expandedDirs: new Set(['']),
+    treeFilter: '',
+    treeSelectedPath: null,
+    workspaceSwitching: false,
 
     tabs: [],
     activeTabPath: null,
@@ -118,6 +136,7 @@ class Store {
     git: null,
     gitDiffText: '',
     gitSelectedFile: null,
+    gitCommitMsg: '',
     activeBlame: null,
 
     httpMethod: 'GET',
@@ -144,9 +163,10 @@ class Store {
     return () => this.listeners.delete(fn);
   }
 
-  emit() {
+  emit(...scopes: UiScope[]) {
+    const scopeSet = new Set<UiScope>(scopes.length > 0 ? scopes : ['all']);
     for (const fn of this.listeners) {
-      fn();
+      fn(scopeSet);
     }
   }
 
@@ -161,6 +181,30 @@ class Store {
 }
 
 export const store = new Store();
+
+const RECENT_WS_KEY = 'quickidea.recentWorkspaces.v1';
+
+export function loadRecentWorkspaces(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_WS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function rememberRecentWorkspace(path: string) {
+  const clean = path.trim();
+  if (!clean) return;
+  const list = [clean, ...loadRecentWorkspaces().filter((p) => p !== clean)].slice(0, 10);
+  try {
+    localStorage.setItem(RECENT_WS_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export function showToast(message: string, kind: 'info' | 'success' | 'error' = 'info') {
   let container = document.getElementById('toast-container');

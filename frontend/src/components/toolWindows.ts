@@ -26,15 +26,37 @@ let terminalInstance: Terminal | null = null;
 let fitAddon: FitAddon | null = null;
 let terminalSocket: WebSocket | null = null;
 let terminalHostEl: HTMLElement | null = null;
+let resizeBound = false;
 
-export function mountOrFocusTerminal(container: HTMLElement) {
+/** Dispose active PTY session so opening a new workspace starts terminal in the new folder. */
+export function resetTerminalSession() {
+  try {
+    terminalSocket?.close();
+  } catch {
+    // ignore
+  }
+  terminalSocket = null;
+  try {
+    terminalInstance?.dispose();
+  } catch {
+    // ignore
+  }
+  terminalInstance = null;
+  fitAddon = null;
+  terminalHostEl?.remove();
+  terminalHostEl = null;
+}
+
+export function mountOrFocusTerminal(container: HTMLElement, shouldFocus = false) {
   if (!terminalHostEl) {
     terminalHostEl = document.createElement('div');
     terminalHostEl.className = 'terminal-wrap';
     terminalHostEl.id = 'pty-terminal-host';
   }
-  container.innerHTML = '';
-  container.appendChild(terminalHostEl);
+  if (terminalHostEl.parentElement !== container) {
+    container.innerHTML = '';
+    container.appendChild(terminalHostEl);
+  }
 
   if (!terminalInstance) {
     terminalInstance = new Terminal({
@@ -95,38 +117,50 @@ export function mountOrFocusTerminal(container: HTMLElement) {
       }
     });
 
-    window.addEventListener('resize', () => {
-      if (store.state.bottomPanel === 'terminal' && fitAddon && terminalInstance) {
-        fitAddon.fit();
-        if (terminalSocket?.readyState === WebSocket.OPEN) {
-          terminalSocket.send(
-            JSON.stringify({
-              type: 'resize',
-              cols: terminalInstance.cols,
-              rows: terminalInstance.rows,
-            }),
-          );
+    if (!resizeBound) {
+      resizeBound = true;
+      window.addEventListener('resize', () => {
+        if (store.state.bottomPanel === 'terminal' && fitAddon && terminalInstance) {
+          fitAddon.fit();
+          if (terminalSocket?.readyState === WebSocket.OPEN) {
+            terminalSocket.send(
+              JSON.stringify({
+                type: 'resize',
+                cols: terminalInstance.cols,
+                rows: terminalInstance.rows,
+              }),
+            );
+          }
         }
-      }
-    });
+      });
+    }
 
     connectWs();
   }
 
   setTimeout(() => {
     fitAddon?.fit();
-    terminalInstance?.focus();
+    if (shouldFocus) {
+      terminalInstance?.focus();
+    }
   }, 40);
 }
 
 export function renderLeftToolWindow(container: HTMLElement, h: ToolWindowHandlers) {
   const kind = store.state.leftPanel;
+  const prevKind = container.dataset.leftKind;
+  const prevScroll = prevKind === kind ? container.querySelector<HTMLElement>('.panel-body')?.scrollTop ?? 0 : 0;
+  container.dataset.leftKind = kind || '';
   if (kind === 'structure') {
     renderStructurePanel(container, h);
   } else if (kind === 'spring') {
     renderSpringPanel(container, h);
   } else if (kind === 'maven') {
     renderMavenPanel(container, h);
+  }
+  const body = container.querySelector<HTMLElement>('.panel-body');
+  if (body && prevScroll > 0) {
+    body.scrollTop = prevScroll;
   }
 }
 
@@ -314,12 +348,29 @@ function renderMavenPanel(container: HTMLElement, h: ToolWindowHandlers) {
 
 export function renderRightToolWindow(container: HTMLElement, h: ToolWindowHandlers) {
   const kind = store.state.rightPanel;
+  const prevKind = container.dataset.rightKind;
+  // Never wipe an input/textarea while the user is actively typing inside HTTP Client or SQL Console
+  if (
+    prevKind === kind &&
+    (kind === 'http' || kind === 'database') &&
+    document.activeElement instanceof HTMLElement &&
+    container.contains(document.activeElement) &&
+    ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
+  ) {
+    return;
+  }
+  const prevScroll = prevKind === kind ? container.querySelector<HTMLElement>('.panel-body')?.scrollTop ?? 0 : 0;
+  container.dataset.rightKind = kind || '';
   if (kind === 'http') {
     renderHttpClientPanel(container, h);
   } else if (kind === 'database') {
     renderDatabasePanel(container, h);
   } else if (kind === 'engine') {
     renderZeroPluginEnginePanel(container, h);
+  }
+  const body = container.querySelector<HTMLElement>('.panel-body');
+  if (body && prevScroll > 0) {
+    body.scrollTop = prevScroll;
   }
 }
 
@@ -559,13 +610,80 @@ function renderZeroPluginEnginePanel(container: HTMLElement, h: ToolWindowHandle
   container.querySelector('#btn-engine-reindex')?.addEventListener('click', h.onReindex);
 }
 
-export function renderBottomToolWindow(container: HTMLElement, h: ToolWindowHandlers) {
+function formatRunLineHtml(ev: { stream: string; text: string; stack_link: { path: string; line: number } | null }, idx: number): string {
+  let cls: string = ev.stream;
+  if (ev.text.includes('[PASS]') || ev.text.includes('[QuickRebel] ⚡')) cls = 'pass';
+  if (ev.text.includes('[FAIL]')) cls = 'fail';
+  const linkHtml = ev.stack_link
+    ? ` <span class="stack-link" data-run-link="${idx}">(${escapeHtml(ev.stack_link.path)}:${ev.stack_link.line})</span>`
+    : '';
+  return `<div class="console-line ${cls}">${escapeHtml(ev.text)}${linkHtml}</div>`;
+}
+
+/** Fast incremental Run console updater: never wipes tabs, tree, or inputs while logs stream! */
+export function renderRunLogsOnly(container: HTMLElement, h: ToolWindowHandlers) {
+  if (store.state.bottomPanel !== 'run') return;
+  const sc = container.querySelector<HTMLElement>('#run-console-scroll');
+  if (!sc) {
+    renderBottomToolWindow(container, h, false);
+    return;
+  }
+  const runLogs = store.state.runLogs;
+  const wasAtBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 36;
+  const renderedCount = Number(sc.dataset.renderedCount || '0');
+
+  if (runLogs.length === 0) {
+    sc.dataset.renderedCount = '0';
+    sc.innerHTML =
+      '<div style="color:var(--text-muted);">Ready. Press Shift+F10 or click any green ▶ icon in the gutter to compile & run Java classes with Built-in QuickRebel HotSwap automatically attached.</div>';
+    return;
+  }
+
+  if (renderedCount > 0 && runLogs.length >= renderedCount) {
+    const frag = document.createDocumentFragment();
+    const tmp = document.createElement('div');
+    for (let i = renderedCount; i < runLogs.length; i++) {
+      tmp.innerHTML = formatRunLineHtml(runLogs[i], i);
+      const node = tmp.firstElementChild;
+      if (node) frag.appendChild(node);
+    }
+    sc.appendChild(frag);
+    sc.dataset.renderedCount = String(runLogs.length);
+  } else {
+    sc.innerHTML = runLogs.map((ev, i) => formatRunLineHtml(ev, i)).join('');
+    sc.dataset.renderedCount = String(runLogs.length);
+  }
+
+  if (wasAtBottom) {
+    sc.scrollTop = sc.scrollHeight;
+  }
+}
+
+export function renderBottomToolWindow(container: HTMLElement, h: ToolWindowHandlers, focusTerminal = false) {
   const { bottomPanel, runLogs, runRunning, rebel, allDiagnostics, todos, usagesList, usagesSymbol, git } =
     store.state;
   const errCount = allDiagnostics.filter((d) => d.severity === 'error').length;
   const warnCount = allDiagnostics.length - errCount;
   const gitCount = git?.changes.length || 0;
   const rebelCount = (rebel?.hotswap_count || 0) + (rebel?.fast_restart_count || 0);
+
+  // Preserve scroll positions of existing scrollable panes inside bottom panel
+  const prevScrolls = new Map<string, number>();
+  container.querySelectorAll<HTMLElement>('[data-keep-scroll]').forEach((el) => {
+    const k = el.dataset.keepScroll;
+    if (k) prevScrolls.set(k, el.scrollTop);
+  });
+  const prevRunScroll = container.querySelector<HTMLElement>('#run-console-scroll');
+  const prevRunAtBottom = prevRunScroll
+    ? prevRunScroll.scrollHeight - prevRunScroll.scrollTop - prevRunScroll.clientHeight < 36
+    : true;
+  const prevRunTop = prevRunScroll ? prevRunScroll.scrollTop : 0;
+
+  // Keep existing mounted terminal node detached cleanly before rebuilding chrome header
+  const preserveTerminal = bottomPanel === 'terminal' && terminalHostEl && terminalHostEl.parentElement;
+  if (preserveTerminal && terminalHostEl) {
+    terminalHostEl.remove();
+  }
 
   const tabsHtml = `
     <div class="bottom-tabs">
@@ -618,13 +736,15 @@ export function renderBottomToolWindow(container: HTMLElement, h: ToolWindowHand
 
   container.querySelectorAll<HTMLElement>('[data-btab]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      store.state.bottomPanel = btn.dataset.btab as typeof store.state.bottomPanel;
-      store.emit();
+      const target = btn.dataset.btab as typeof store.state.bottomPanel;
+      store.state.bottomPanel = target;
+      renderBottomToolWindow(container, h, target === 'terminal');
+      store.emit('rails');
     });
   });
   container.querySelector('#btn-bottom-close')?.addEventListener('click', () => {
     store.state.bottomPanel = null;
-    store.emit();
+    store.emit('bottom', 'rails');
   });
   container.querySelector('#btn-bottom-stop')?.addEventListener('click', h.onStopRun);
   container.querySelector('#btn-bottom-clear')?.addEventListener('click', h.onClearRunLogs);
@@ -637,36 +757,28 @@ export function renderBottomToolWindow(container: HTMLElement, h: ToolWindowHand
   if (!host) return;
 
   if (bottomPanel === 'terminal') {
-    mountOrFocusTerminal(host);
+    mountOrFocusTerminal(host, focusTerminal);
   } else if (bottomPanel === 'rebel') {
     renderRebelPanel(host, h);
   } else if (bottomPanel === 'run') {
     const html =
       runLogs.length === 0
         ? '<div style="color:var(--text-muted);">Ready. Press Shift+F10 or click any green ▶ icon in the gutter to compile & run Java classes with Built-in QuickRebel HotSwap automatically attached.</div>'
-        : runLogs
-            .map((ev, i) => {
-              let cls: string = ev.stream;
-              if (ev.text.includes('[PASS]') || ev.text.includes('[QuickRebel] ⚡')) cls = 'pass';
-              if (ev.text.includes('[FAIL]')) cls = 'fail';
-              const linkHtml = ev.stack_link
-                ? ` <span class="stack-link" data-run-link="${i}">(${escapeHtml(ev.stack_link.path)}:${ev.stack_link.line})</span>`
-                : '';
-              return `<div class="console-line ${cls}">${escapeHtml(ev.text)}${linkHtml}</div>`;
-            })
-            .join('');
-    host.innerHTML = `<div class="run-console" id="run-console-scroll">${html}</div>`;
-    host.querySelectorAll<HTMLElement>('[data-run-link]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const ev = runLogs[Number(el.dataset.runLink)];
+        : runLogs.map((ev, i) => formatRunLineHtml(ev, i)).join('');
+    host.innerHTML = `<div class="run-console" id="run-console-scroll" data-rendered-count="${runLogs.length}">${html}</div>`;
+    const sc = host.querySelector<HTMLElement>('#run-console-scroll');
+    if (sc) {
+      sc.addEventListener('click', (e) => {
+        const link = (e.target as HTMLElement).closest<HTMLElement>('[data-run-link]');
+        if (!link) return;
+        const ev = store.state.runLogs[Number(link.dataset.runLink)];
         if (ev?.stack_link) h.onJumpTo(ev.stack_link.path, ev.stack_link.line, 1);
       });
-    });
-    const sc = host.querySelector('#run-console-scroll');
-    if (sc) sc.scrollTop = sc.scrollHeight;
+      sc.scrollTop = prevRunAtBottom ? sc.scrollHeight : prevRunTop;
+    }
   } else if (bottomPanel === 'problems') {
     host.innerHTML = `
-      <div style="overflow:auto;flex:1;">
+      <div style="overflow:auto;flex:1;" data-keep-scroll="problems">
         <div class="section-label">
           <span>Workspace Inspections (${errCount} errors, ${warnCount} warnings)</span>
         </div>
@@ -713,7 +825,7 @@ export function renderBottomToolWindow(container: HTMLElement, h: ToolWindowHand
     renderGitPanel(host, h);
   } else if (bottomPanel === 'usages') {
     host.innerHTML = `
-      <div style="overflow:auto;flex:1;">
+      <div style="overflow:auto;flex:1;" data-keep-scroll="usages">
         <div class="section-label"><span>Usages of "${escapeHtml(usagesSymbol || '...')}" (${usagesList.length})</span></div>
         ${
           usagesList.length === 0
@@ -742,7 +854,7 @@ export function renderBottomToolWindow(container: HTMLElement, h: ToolWindowHand
     });
   } else if (bottomPanel === 'todos') {
     host.innerHTML = `
-      <div style="overflow:auto;flex:1;">
+      <div style="overflow:auto;flex:1;" data-keep-scroll="todos">
         <div class="section-label"><span>TODO / FIXME Items (${todos.length})</span></div>
         ${
           todos.length === 0
@@ -770,10 +882,18 @@ export function renderBottomToolWindow(container: HTMLElement, h: ToolWindowHand
       });
     });
   }
+
+  // Restore scroll positions of bottom panes
+  container.querySelectorAll<HTMLElement>('[data-keep-scroll]').forEach((el) => {
+    const k = el.dataset.keepScroll;
+    if (k && prevScrolls.has(k)) {
+      el.scrollTop = prevScrolls.get(k)!;
+    }
+  });
 }
 
 function renderGitPanel(host: HTMLElement, h: ToolWindowHandlers) {
-  const { git, gitDiffText } = store.state;
+  const { git, gitDiffText, gitCommitMsg } = store.state;
   if (!git?.is_repo) {
     host.innerHTML = '<div style="padding:14px;color:var(--text-muted);">Current workspace is not a Git repository.</div>';
     return;
@@ -792,7 +912,7 @@ function renderGitPanel(host: HTMLElement, h: ToolWindowHandlers) {
 
   host.innerHTML = `
     <div class="split-pane">
-      <div class="split-left">
+      <div class="split-left" data-keep-scroll="git-left">
         <div style="padding:8px;border-bottom:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:6px;">
           <div style="display:flex;gap:5px;align-items:center;">
             <select class="qi-select" id="git-branch-sel" style="flex:1;padding:3px 6px;font-size:11.5px;">
@@ -801,7 +921,7 @@ function renderGitPanel(host: HTMLElement, h: ToolWindowHandlers) {
             <button class="mini-pill-btn" id="btn-git-stage-all">Stage All</button>
           </div>
           <div style="display:flex;gap:5px;">
-            <input class="qi-input" id="git-commit-msg" style="flex:1;padding:4px 7px;font-size:12px;" placeholder="Commit message..." />
+            <input class="qi-input" id="git-commit-msg" style="flex:1;padding:4px 7px;font-size:12px;" placeholder="Commit message..." value="${escapeAttr(gitCommitMsg)}" />
             <button class="qi-btn primary" id="btn-git-commit" style="height:26px;padding:0 10px;">Commit</button>
           </div>
         </div>
@@ -837,9 +957,13 @@ function renderGitPanel(host: HTMLElement, h: ToolWindowHandlers) {
           )
           .join('')}
       </div>
-      <div class="split-right">${diffHtml}</div>
+      <div class="split-right" data-keep-scroll="git-right">${diffHtml}</div>
     </div>
   `;
+
+  host.querySelector('#git-commit-msg')?.addEventListener('input', (e) => {
+    store.state.gitCommitMsg = (e.target as HTMLInputElement).value;
+  });
 
   host.querySelector('#git-branch-sel')?.addEventListener('change', async (e) => {
     const branch = (e.target as HTMLSelectElement).value;
@@ -862,13 +986,14 @@ function renderGitPanel(host: HTMLElement, h: ToolWindowHandlers) {
   });
 
   host.querySelector('#btn-git-commit')?.addEventListener('click', async () => {
-    const msg = (host.querySelector('#git-commit-msg') as HTMLInputElement)?.value || '';
+    const msg = store.state.gitCommitMsg || (host.querySelector('#git-commit-msg') as HTMLInputElement)?.value || '';
     if (!msg.trim()) {
       showToast('Please enter a commit message', 'error');
       return;
     }
     try {
       await api.gitCommit(msg);
+      store.state.gitCommitMsg = '';
       showToast('Committed changes', 'success');
       h.onRefreshGit();
     } catch (err) {
@@ -899,7 +1024,7 @@ function renderGitPanel(host: HTMLElement, h: ToolWindowHandlers) {
       try {
         const res = await api.gitDiff(ch.path, ch.staged);
         store.state.gitDiffText = res.diff || '(Untracked or empty diff)';
-        store.emit();
+        store.emit('bottom');
       } catch (err) {
         showToast(String(err), 'error');
       }

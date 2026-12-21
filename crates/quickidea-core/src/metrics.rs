@@ -55,6 +55,7 @@ impl MetricsCollector {
             indexed_files: stats.files_indexed,
             indexed_symbols: stats.symbols_indexed,
             index_duration_ms: stats.index_duration_ms,
+            indexing: stats.indexing,
             active_runs,
             active_terminals,
             zero_plugin_mode: true,

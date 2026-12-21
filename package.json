@@ -1,6 +1,6 @@
 {
   "name": "quickidea",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "QuickIDEA — Ultra-fast, low-memory, zero-plugin JetBrains IDEA-style IDE in Rust + Tauri",
   "scripts": {

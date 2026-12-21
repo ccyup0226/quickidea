@@ -6,7 +6,21 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::path::Path;
 
+pub fn has_git_repo(root: &Path) -> bool {
+    let mut cur = Some(root);
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
 fn run_git(root: &Path, args: &[&str]) -> Result<String> {
+    if !has_git_repo(root) {
+        return Err(anyhow!("not a git repository"));
+    }
     let out = crate::project::std_command_no_window("git")
         .current_dir(root)
         .args(args)

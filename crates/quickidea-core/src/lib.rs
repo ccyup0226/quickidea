@@ -17,7 +17,9 @@ use indexer::WorkspaceIndex;
 use metrics::MetricsCollector;
 use models::*;
 use runner::RunManager;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use terminal::TerminalManager;
 use tokio::sync::RwLock;
@@ -26,7 +28,9 @@ use tokio::sync::RwLock;
 /// Shared directly by both `quickidea-server` (CLI / Web / Remote) and `src-tauri` (Native Desktop).
 pub struct QuickIdeaEngine {
     root: RwLock<PathBuf>,
-    index: RwLock<WorkspaceIndex>,
+    index: Arc<RwLock<WorkspaceIndex>>,
+    indexing: Arc<AtomicBool>,
+    index_gen: Arc<AtomicU64>,
     pub runner: Arc<RunManager>,
     pub terminal: Arc<TerminalManager>,
     pub metrics: MetricsCollector,
@@ -50,7 +54,9 @@ impl QuickIdeaEngine {
         let index = WorkspaceIndex::build(&canonical);
         Ok(Self {
             root: RwLock::new(canonical),
-            index: RwLock::new(index),
+            index: Arc::new(RwLock::new(index)),
+            indexing: Arc::new(AtomicBool::new(false)),
+            index_gen: Arc::new(AtomicU64::new(1)),
             runner: Arc::new(RunManager::new()),
             terminal: Arc::new(TerminalManager::new()),
             metrics: MetricsCollector::new(),
@@ -61,37 +67,109 @@ impl QuickIdeaEngine {
         self.root.read().await.clone()
     }
 
+    pub fn is_indexing(&self) -> bool {
+        self.indexing.load(Ordering::Relaxed)
+    }
+
+    fn spawn_background_index(&self, canonical: PathBuf) {
+        let gen = self.index_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.indexing.store(true, Ordering::SeqCst);
+        let index_arc = Arc::clone(&self.index);
+        let indexing_arc = Arc::clone(&self.indexing);
+        let gen_arc = Arc::clone(&self.index_gen);
+
+        tokio::spawn(async move {
+            let built = tokio::task::spawn_blocking(move || WorkspaceIndex::build(&canonical)).await;
+            if let Ok(new_index) = built {
+                if gen_arc.load(Ordering::SeqCst) == gen {
+                    *index_arc.write().await = new_index;
+                    indexing_arc.store(false, Ordering::SeqCst);
+                }
+            } else if gen_arc.load(Ordering::SeqCst) == gen {
+                indexing_arc.store(false, Ordering::SeqCst);
+            }
+        });
+    }
+
+    /// Instant workspace switch (< 30ms UI response): updates root immediately and runs parallel AST indexing in background.
     pub async fn switch_workspace(&self, new_root: PathBuf) -> Result<ProjectProfile> {
         if !new_root.is_dir() {
             return Err(anyhow!("Workspace directory does not exist: {}", new_root.display()));
         }
         let canonical = normalize_root(new_root);
-        let new_index = WorkspaceIndex::build(&canonical);
-        *self.root.write().await = canonical;
-        *self.index.write().await = new_index;
+        *self.root.write().await = canonical.clone();
+        *self.index.write().await = WorkspaceIndex::default();
+        self.spawn_background_index(canonical);
         Ok(self.project_profile().await)
     }
 
     pub async fn reindex_all(&self) -> IndexStats {
         let root = self.root.read().await.clone();
-        let new_index = WorkspaceIndex::build(&root);
-        let stats = new_index.stats();
-        *self.index.write().await = new_index;
-        stats
+        let gen = self.index_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.indexing.store(true, Ordering::SeqCst);
+        let built = tokio::task::spawn_blocking(move || WorkspaceIndex::build(&root)).await;
+        if let Ok(new_index) = built {
+            let stats = new_index.stats_with_flag(false);
+            if self.index_gen.load(Ordering::SeqCst) == gen {
+                *self.index.write().await = new_index;
+                self.indexing.store(false, Ordering::SeqCst);
+            }
+            stats
+        } else {
+            self.indexing.store(false, Ordering::SeqCst);
+            self.index.read().await.stats_with_flag(false)
+        }
     }
 
     pub async fn project_profile(&self) -> ProjectProfile {
         let root = self.root.read().await.clone();
-        let index = self.index.read().await;
-        let symbols = index.all_symbols();
-        let stats = index.stats();
-        project::analyze_project(&root, &symbols, stats)
+        let indexing = self.is_indexing();
+        let (symbols, stats) = {
+            let index = self.index.read().await;
+            (index.all_symbols(), index.stats_with_flag(indexing))
+        };
+        tokio::task::spawn_blocking(move || project::analyze_project(&root, &symbols, stats))
+            .await
+            .unwrap_or_else(|_| project::analyze_project(Path::new("."), &[], IndexStats {
+                files_indexed: 0,
+                symbols_indexed: 0,
+                endpoints_found: 0,
+                beans_found: 0,
+                todos_found: 0,
+                index_duration_ms: 0,
+                indexing,
+            }))
     }
 
     pub async fn file_tree(&self, compact_packages: bool) -> Result<FileNode> {
         let root = self.root.read().await.clone();
-        let git_map = git::git_file_status_map(&root);
-        workspace::build_file_tree(&root, &git_map, compact_packages)
+        tokio::task::spawn_blocking(move || {
+            // Do not block tree rendering on spawning `git status`; frontend overlays git badges asynchronously!
+            let empty_git = HashMap::new();
+            workspace::build_file_tree(&root, &empty_git, compact_packages)
+        })
+        .await
+        .map_err(|e| anyhow!("Tree task join error: {}", e))?
+    }
+
+    pub async fn discover_databases(&self) -> Vec<String> {
+        let index = self.index.read().await;
+        if !index.all_files.is_empty() {
+            return index
+                .all_files
+                .iter()
+                .filter(|rel| {
+                    let lower = rel.to_lowercase();
+                    lower.ends_with(".db") || lower.ends_with(".sqlite") || lower.ends_with(".sqlite3")
+                })
+                .cloned()
+                .collect();
+        }
+        drop(index);
+        let root = self.root.read().await.clone();
+        tokio::task::spawn_blocking(move || database::discover_sqlite_databases_shallow(&root))
+            .await
+            .unwrap_or_default()
     }
 
     pub async fn read_file(&self, rel: &str) -> Result<String> {
@@ -266,14 +344,7 @@ impl QuickIdeaEngine {
     }
 
     pub async fn all_diagnostics(&self) -> Vec<Diagnostic> {
-        let root = self.root.read().await.clone();
-        let index = self.index.read().await;
-        let mut all = Vec::new();
-        for (rel, fdata) in &index.files {
-            if let Ok(src) = workspace::read_file_content(&root, rel) {
-                all.extend(intelligence::diagnose_file(&index, rel, &fdata.language, &src));
-            }
-        }
+        let mut all = self.index.read().await.all_cached_diagnostics();
         all.extend(self.runner.compiler_diagnostics().await);
         all
     }
@@ -300,7 +371,8 @@ impl QuickIdeaEngine {
     }
 
     pub async fn metrics_snapshot(&self) -> SystemMetrics {
-        let stats = self.index.read().await.stats();
+        let indexing = self.is_indexing();
+        let stats = self.index.read().await.stats_with_flag(indexing);
         let runs = self.runner.active_count().await;
         let terms = self.terminal.active_count().await;
         self.metrics.snapshot(&stats, runs, terms)

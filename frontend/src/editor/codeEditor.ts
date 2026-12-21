@@ -134,11 +134,14 @@ const rainbowBracketsPlugin = ViewPlugin.fromClass(
       this.decorations = this.build(view);
     }
     update(update: ViewUpdate) {
-      if (update.docChanged || update.viewportChanged) {
+      if (update.docChanged) {
         this.decorations = this.build(update.view);
       }
     }
     build(view: EditorView): DecorationSet {
+      if (view.state.doc.length > 150_000) {
+        return Decoration.none;
+      }
       const builder = new RangeSetBuilder<Decoration>();
       const doc = view.state.doc.toString();
       let depth = 0;

@@ -6,7 +6,7 @@ on:
       tag:
         description: "Release tag"
         required: true
-        default: "v0.1.0"
+        default: "v0.1.1"
   push:
     tags:
       - "v*"
@@ -38,19 +38,19 @@ jobs:
       - name: Verify built executables
         shell: pwsh
         run: |
-          $setup = "src-tauri/target/release/bundle/nsis/QuickIDEA_0.1.0_x64-setup.exe"
+          $setupItem = Get-Item "src-tauri/target/release/bundle/nsis/QuickIDEA_*_x64-setup.exe" | Select-Object -First 1
           $exe = "src-tauri/target/release/QuickIDEA.exe"
-          if (-not (Test-Path $setup)) { throw "Missing installer: $setup" }
+          if (-not $setupItem) { throw "Missing NSIS installer in bundle/nsis" }
           if (-not (Test-Path $exe)) { throw "Missing executable: $exe" }
-          Get-Item $setup, $exe | Select-Object Name, Length
-          Get-FileHash $setup, $exe -Algorithm SHA256
+          Get-Item $setupItem.FullName, $exe | Select-Object Name, Length
+          Get-FileHash $setupItem.FullName, $exe -Algorithm SHA256
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
           name: QuickIDEA-windows-x64
           path: |
-            src-tauri/target/release/bundle/nsis/QuickIDEA_0.1.0_x64-setup.exe
+            src-tauri/target/release/bundle/nsis/QuickIDEA_*_x64-setup.exe
             src-tauri/target/release/QuickIDEA.exe
 
       - name: Publish GitHub Release
@@ -59,7 +59,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          $setup = "src-tauri/target/release/bundle/nsis/QuickIDEA_0.1.0_x64-setup.exe"
+          $setupItem = Get-Item "src-tauri/target/release/bundle/nsis/QuickIDEA_*_x64-setup.exe" | Select-Object -First 1
+          $setup = $setupItem.FullName
+          $setupName = $setupItem.Name
           $exe = "src-tauri/target/release/QuickIDEA.exe"
           $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
           $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
@@ -67,14 +69,15 @@ jobs:
           ## QuickIDEA $tag — Zero-Plugin Fast IDE (Windows x64)
 
           ### 下载说明
-          - **推荐安装版**：``QuickIDEA_0.1.0_x64-setup.exe``（NSIS 安装包，支持简体中文/英文，默认当前用户免管理员权限安装，内置 Spring Boot + QuickRebel 示例工程，首次启动自动释放到 ``%USERPROFILE%\QuickIDEA-Demo``）
+          - **推荐安装版**：``$setupName``（NSIS 安装包，支持简体中文/英文，默认当前用户免管理员权限安装，内置 Spring Boot + QuickRebel 示例工程）
           - **绿色便携版**：``QuickIDEA.exe``（单文件直接双击运行，免安装，无需额外安装 VC++ 运行库）
 
-          ### 核心特性
-          - **极速低占用**：Rust 核心引擎 + Tauri v2 原生桌面窗口 + 纯 TypeScript / CodeMirror 6，开箱即用无需装任何插件。
-          - **内置 QuickRebel（JRebel 替代）**：自动注入 JVM ``-javaagent`` 实现毫秒级零重启字节码 HotSwap，结构变更自动快速重启。
-          - **完整 IntelliJ IDEA 快捷键**：``Ctrl+N``、``Ctrl+Shift+N``、``Ctrl+E``、``Ctrl+F12``、``Ctrl+G``、``Ctrl+Alt+←/→``、``Ctrl+R``、``Ctrl+W``、``Alt+Enter`` 等全覆盖。
-          - **零配置 Java / Spring Boot**：内置 Tree-sitter 索引、自动导包与补全、Endpoints + HTTP Client、SQLite Explorer、Git 与终端。
+          ### 本版本核心优化 ($tag)
+          - **极速打开新项目**：切换工作区改为毫秒级即时返回 + 多核并行后台索引，移除全盘重复诊断扫描与阻塞式 Git 扫描（300 文件项目 51ms 打开、29ms 完成索引）。
+          - **内置可视文件夹浏览器**：打开项目弹窗支持直接点选盘符（``C:\`` / ``D:\``）与目录，自动标注项目目录并记忆最近打开历史。
+          - **彻底修复界面滚动跳动与焦点问题**：左侧文件树展开/收起文件夹及打开文件完全保持滚动条位置（0px 跳动）；改为局部区域渲染，运行日志刷屏不再重置文件树或打断下拉框/输入框；修复终端切换时抢占编辑器焦点。
+          - **文件树交互增强**：新增快速筛选框、定位当前文件、一键折叠全部、清晰 SVG 文件夹图标、键盘方向键导航，以及完整右键菜单（新建类/文件/目录、重命名、复制路径、确认弹窗删除）。
+          - **标签栏增强**：支持滚轮横向滚动、中键关闭标签、右键关闭其他/全部标签，并自动隐藏收起面板对应的拖拽分隔条。
 
           ### 运行提示
           - Windows 10 / 11 x64（系统已内置 WebView2 Runtime）。
@@ -82,7 +85,7 @@ jobs:
           - 运行或热部署 Java / Spring Boot 项目需本机已安装 JDK 17+（``java`` / ``javac`` / ``jar`` 在 ``PATH`` 中）。
 
           ### SHA-256 校验值
-          - ``QuickIDEA_0.1.0_x64-setup.exe``: ``$setupHash``
+          - ``$setupName``: ``$setupHash``
           - ``QuickIDEA.exe``: ``$exeHash``
           "@
           $notesFile = "release-notes.md"

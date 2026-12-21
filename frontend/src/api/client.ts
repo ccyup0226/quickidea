@@ -171,6 +171,7 @@ export interface IndexStats {
   beans_found: number;
   todos_found: number;
   index_duration_ms: number;
+  indexing?: boolean;
 }
 
 export interface ProjectProfile {
@@ -282,9 +283,22 @@ export interface SystemMetrics {
   indexed_files: number;
   indexed_symbols: number;
   index_duration_ms: number;
+  indexing?: boolean;
   active_runs: number;
   active_terminals: number;
   zero_plugin_mode: boolean;
+}
+
+export interface DirBrowseEntry {
+  name: string;
+  path: string;
+  is_project: boolean;
+}
+
+export interface DirBrowseResponse {
+  current: string;
+  parent: string | null;
+  entries: DirBrowseEntry[];
 }
 
 export interface RunEvent {
@@ -345,6 +359,8 @@ export const api = {
   openWorkspace: (path: string) =>
     req<ProjectProfile>('/api/workspace/open', { method: 'POST', body: JSON.stringify({ path }) }),
   reindex: () => req<IndexStats>('/api/workspace/reindex', { method: 'POST' }),
+  browseDirs: (path?: string) =>
+    req<DirBrowseResponse>(`/api/fs/browse?path=${encodeURIComponent(path || '')}`),
   getFileTree: (compact = true) => req<FileNode>(`/api/files/tree?compact=${compact}`),
   readFile: (path: string) =>
     req<{
