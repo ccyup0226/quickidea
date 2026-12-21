@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.4.0</version>
+    </parent>
+
+    <groupId>com.quickidea</groupId>
+    <artifactId>quickshop-demo</artifactId>
+    <version>1.0.0</version>
+    <name>QuickShop Spring Demo</name>
+    <description>Zero-dependency compilable Spring-style REST demo bundled with QuickIDEA</description>
+
+    <properties>
+        <java.version>21</java.version>
+        <maven.compiler.release>21</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.quickidea</groupId>
+            <artifactId>quickidea-embedded-web</artifactId>
+            <version>0.1.0</version>
+            <scope>quickidea-builtin</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.quickidea</groupId>
+            <artifactId>quickidea-test-jupiter</artifactId>
+            <version>0.1.0</version>
+            <scope>quickidea-builtin</scope>
+        </dependency>
+    </dependencies>
+</project>

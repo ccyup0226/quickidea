@@ -1,0 +1,16 @@
+{
+  "name": "quickidea",
+  "version": "0.1.0",
+  "private": true,
+  "description": "QuickIDEA — Ultra-fast, low-memory, zero-plugin JetBrains IDEA-style IDE in Rust + Tauri",
+  "scripts": {
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build:frontend": "npm --prefix frontend run build",
+    "build:backend": "cargo build --release -p quickidea-server",
+    "build": "npm run build:frontend && npm run build:backend",
+    "start": "cargo run --release -p quickidea-server --",
+    "test:rust": "cargo test --workspace",
+    "tauri:dev": "npx @tauri-apps/cli dev",
+    "tauri:build": "npx @tauri-apps/cli build"
+  }
+}

@@ -1,0 +1,12 @@
+server:
+  port: 8085
+
+spring:
+  application:
+    name: quickshop-demo
+  datasource:
+    url: jdbc:sqlite:data/quickshop.db
+
+quickidea:
+  zero-plugin: true
+  auto-index: true

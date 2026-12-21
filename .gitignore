@@ -1,16 +1,16 @@
-# Compiled class file
+# Rust / Cargo
+/target/
+**/target/
+Cargo.lock
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+.vite/
+
+# Java / Build outputs
 *.class
-
-# Log file
 *.log
-
-# BlueJ files
-*.ctxt
-
-# Mobile Tools for Java (J2ME)
-.mtj.tmp/
-
-# Package Files #
 *.jar
 *.war
 *.nar
@@ -18,7 +18,13 @@
 *.zip
 *.tar.gz
 *.rar
-
-# virtual machine crash logs, see http://www.java.com/en/download/help/error_hotspot.xml
 hs_err_pid*
 replay_pid*
+.quickidea/
+examples/spring-demo/.quickidea-out/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
