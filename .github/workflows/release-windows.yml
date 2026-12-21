@@ -1,0 +1,96 @@
+name: Release Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag"
+        required: true
+        default: "v0.1.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+
+      - name: Build QuickIDEA Windows x64 (.exe + NSIS setup)
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis
+
+      - name: Verify built executables
+        shell: pwsh
+        run: |
+          $setup = "src-tauri/target/release/bundle/nsis/QuickIDEA_0.1.0_x64-setup.exe"
+          $exe = "src-tauri/target/release/QuickIDEA.exe"
+          if (-not (Test-Path $setup)) { throw "Missing installer: $setup" }
+          if (-not (Test-Path $exe)) { throw "Missing executable: $exe" }
+          Get-Item $setup, $exe | Select-Object Name, Length
+          Get-FileHash $setup, $exe -Algorithm SHA256
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuickIDEA-windows-x64
+          path: |
+            src-tauri/target/release/bundle/nsis/QuickIDEA_0.1.0_x64-setup.exe
+            src-tauri/target/release/QuickIDEA.exe
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $setup = "src-tauri/target/release/bundle/nsis/QuickIDEA_0.1.0_x64-setup.exe"
+          $exe = "src-tauri/target/release/QuickIDEA.exe"
+          $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          $notes = @"
+          ## QuickIDEA $tag — Zero-Plugin Fast IDE (Windows x64)
+
+          ### 下载说明
+          - **推荐安装版**：``QuickIDEA_0.1.0_x64-setup.exe``（NSIS 安装包，支持简体中文/英文，默认当前用户免管理员权限安装，内置 Spring Boot + QuickRebel 示例工程，首次启动自动释放到 ``%USERPROFILE%\QuickIDEA-Demo``）
+          - **绿色便携版**：``QuickIDEA.exe``（单文件直接双击运行，免安装，无需额外安装 VC++ 运行库）
+
+          ### 核心特性
+          - **极速低占用**：Rust 核心引擎 + Tauri v2 原生桌面窗口 + 纯 TypeScript / CodeMirror 6，开箱即用无需装任何插件。
+          - **内置 QuickRebel（JRebel 替代）**：自动注入 JVM ``-javaagent`` 实现毫秒级零重启字节码 HotSwap，结构变更自动快速重启。
+          - **完整 IntelliJ IDEA 快捷键**：``Ctrl+N``、``Ctrl+Shift+N``、``Ctrl+E``、``Ctrl+F12``、``Ctrl+G``、``Ctrl+Alt+←/→``、``Ctrl+R``、``Ctrl+W``、``Alt+Enter`` 等全覆盖。
+          - **零配置 Java / Spring Boot**：内置 Tree-sitter 索引、自动导包与补全、Endpoints + HTTP Client、SQLite Explorer、Git 与终端。
+
+          ### 运行提示
+          - Windows 10 / 11 x64（系统已内置 WebView2 Runtime）。
+          - 首次运行若弹出 Windows SmartScreen 提示，点击 **更多信息 → 仍要运行** 即可。
+          - 运行或热部署 Java / Spring Boot 项目需本机已安装 JDK 17+（``java`` / ``javac`` / ``jar`` 在 ``PATH`` 中）。
+
+          ### SHA-256 校验值
+          - ``QuickIDEA_0.1.0_x64-setup.exe``: ``$setupHash``
+          - ``QuickIDEA.exe``: ``$exeHash``
+          "@
+          $notesFile = "release-notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $setup $exe --clobber
+            gh release edit $tag --notes-file $notesFile
+          } else {
+            gh release create $tag $setup $exe --title "QuickIDEA $tag (Windows x64)" --notes-file $notesFile
+          }
