@@ -87,10 +87,14 @@ jobs:
           "@
           $notesFile = "release-notes.md"
           Set-Content -Path $notesFile -Value $notes -Encoding UTF8
-          gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag 2>$null | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          if ($exists) {
             gh release upload $tag $setup $exe --clobber
             gh release edit $tag --notes-file $notesFile
           } else {
-            gh release create $tag $setup $exe --title "QuickIDEA $tag (Windows x64)" --notes-file $notesFile
+            gh release create $tag $setup $exe --target main --title "QuickIDEA $tag (Windows x64)" --notes-file $notesFile
           }
