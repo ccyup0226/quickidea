@@ -5,10 +5,12 @@ use anyhow::{anyhow, Result};
 use regex::Regex;
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 
 fn run_git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").current_dir(root).args(args).output()?;
+    let out = crate::project::std_command_no_window("git")
+        .current_dir(root)
+        .args(args)
+        .output()?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     } else {

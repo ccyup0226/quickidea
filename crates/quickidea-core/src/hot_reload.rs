@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::Command;
 
 /// Version tag embedded in marker file so agent JAR rebuilds automatically if upgraded.
 const AGENT_VERSION: &str = "quickrebel-v1";
@@ -48,7 +47,7 @@ pub async fn ensure_agent_jar(root: &Path) -> Result<PathBuf> {
     )?;
 
     // Compile agent with host javac
-    let compile = Command::new("javac")
+    let compile = crate::project::tokio_command_no_window("javac")
         .arg("-encoding")
         .arg("UTF-8")
         .arg("-d")
@@ -66,7 +65,7 @@ pub async fn ensure_agent_jar(root: &Path) -> Result<PathBuf> {
     }
 
     // Package agent JAR with host jar tool
-    let pack = Command::new("jar")
+    let pack = crate::project::tokio_command_no_window("jar")
         .arg("cfm")
         .arg(&jar_path)
         .arg(&manifest_file)

@@ -340,7 +340,7 @@ impl RunManager {
                     }
                 }
                 // Fast single-file incremental javac first!
-                let inc = Command::new("javac")
+                let inc = crate::project::tokio_command_no_window("javac")
                     .current_dir(&root)
                     .arg("-encoding")
                     .arg("UTF-8")
@@ -619,7 +619,7 @@ impl RunManager {
             None,
         );
 
-        let mut cmd = Command::new("javac");
+        let mut cmd = crate::project::tokio_command_no_window("javac");
         cmd.current_dir(root)
             .arg("-encoding")
             .arg("UTF-8")
@@ -697,7 +697,7 @@ impl RunManager {
             None
         };
 
-        let mut cmd = Command::new("java");
+        let mut cmd = crate::project::tokio_command_no_window("java");
         cmd.current_dir(root);
         if let Some(ref jar) = agent_jar {
             emit_line(
@@ -750,7 +750,7 @@ impl RunManager {
             return 1;
         }
 
-        let compile_harness = Command::new("javac")
+        let compile_harness = crate::project::tokio_command_no_window("javac")
             .current_dir(root)
             .arg("-cp")
             .arg(&classes_dir)
@@ -800,7 +800,7 @@ impl RunManager {
             return 1;
         }
 
-        let mut cmd = Command::new("java");
+        let mut cmd = crate::project::tokio_command_no_window("java");
         cmd.current_dir(root)
             .arg("-cp")
             .arg(&classes_dir)
@@ -827,7 +827,7 @@ impl RunManager {
         };
         let resolved_cmd = crate::project::which_binary(&config.command)
             .unwrap_or_else(|| config.command.clone());
-        let mut cmd = Command::new(&resolved_cmd);
+        let mut cmd = crate::project::tokio_command_no_window(&resolved_cmd);
         cmd.current_dir(&cwd)
             .args(&config.args)
             .stdout(Stdio::piped())
@@ -839,7 +839,13 @@ impl RunManager {
         if is_java_runner && self.rebel_config().await.enabled {
             if let Ok(jar) = hot_reload::ensure_agent_jar(root).await {
                 let existing = std::env::var("JAVA_TOOL_OPTIONS").unwrap_or_default();
-                let injected = format!("{} -javaagent:{}", existing, jar.display()).trim().to_string();
+                let jar_str = jar.display().to_string();
+                let agent_opt = if jar_str.contains(' ') {
+                    format!("\"-javaagent:{}\"", jar_str)
+                } else {
+                    format!("-javaagent:{}", jar_str)
+                };
+                let injected = format!("{} {}", existing, agent_opt).trim().to_string();
                 cmd.env("JAVA_TOOL_OPTIONS", injected);
                 emit_line(
                     session,
@@ -935,7 +941,7 @@ async fn compile_all_main_java(root: &Path, out_dir: &Path) -> Result<std::proce
         return Err(anyhow!("No Java source files found to compile"));
     }
 
-    let mut cmd = Command::new("javac");
+    let mut cmd = crate::project::tokio_command_no_window("javac");
     cmd.current_dir(root)
         .arg("-encoding")
         .arg("UTF-8")

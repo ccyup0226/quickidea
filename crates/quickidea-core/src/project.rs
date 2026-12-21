@@ -80,7 +80,9 @@ pub fn analyze_project(
                 }
                 dependencies.extend(parse_gradle_dependencies(&text, gradle_file));
             }
-            let cmd = if root.join("gradlew").exists() {
+            let cmd = if cfg!(windows) && root.join("gradlew.bat").exists() {
+                "gradlew.bat"
+            } else if !cfg!(windows) && root.join("gradlew").exists() {
                 "./gradlew"
             } else {
                 "gradle"
@@ -477,13 +479,14 @@ pub fn discover_toolchains() -> Vec<ToolchainInfo> {
     static CACHE: std::sync::OnceLock<Vec<ToolchainInfo>> = std::sync::OnceLock::new();
     CACHE
         .get_or_init(|| {
+            let python_bin = if cfg!(windows) { "python" } else { "python3" };
             let probes: &[(&str, &str, &[&str], &str)] = &[
                 ("JDK (java)", "java", &["-version"], "Java"),
                 ("Java Compiler (javac)", "javac", &["-version"], "Java"),
                 ("Maven (mvn)", "mvn", &["-version"], "Build"),
                 ("Gradle", "gradle", &["--version"], "Build"),
                 ("Node.js", "node", &["--version"], "Web"),
-                ("Python 3", "python3", &["--version"], "Python"),
+                ("Python 3", python_bin, &["--version"], "Python"),
                 ("Rust (rustc)", "rustc", &["--version"], "Systems"),
                 ("Go", "go", &["version"], "Systems"),
                 ("Git", "git", &["--version"], "VCS"),
@@ -496,7 +499,7 @@ pub fn discover_toolchains() -> Vec<ToolchainInfo> {
                         s.spawn(move || {
                             let binary_path = which_binary(bin);
                             let (available, version) = if let Some(ref resolved) = binary_path {
-                                match Command::new(resolved).args(args).output() {
+                                match std_command_no_window(resolved).args(args).output() {
                                     Ok(out) => {
                                         let raw = if !out.stdout.is_empty() {
                                             String::from_utf8_lossy(&out.stdout).to_string()
@@ -533,6 +536,29 @@ pub fn discover_toolchains() -> Vec<ToolchainInfo> {
             })
         })
         .clone()
+}
+
+/// Create a `std::process::Command` that suppresses console window flashes in Windows GUI apps.
+pub fn std_command_no_window(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+/// Create a `tokio::process::Command` that suppresses console window flashes in Windows GUI apps.
+pub fn tokio_command_no_window(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = tokio::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
 }
 
 pub fn which_binary(bin: &str) -> Option<String> {
